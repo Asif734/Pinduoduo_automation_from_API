@@ -601,6 +601,25 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertEqual(scheduler.answeredCursor(uid), timeline.cursor)
     }
 
+    func testDiscoveryTimeoutHandoffUsesTransferWithoutSendingAndRespectsDryRun() async throws {
+        let clock = SchedulerTestClock(Date(timeIntervalSince1970: 100))
+        let f = try SchedulerFixture(capturesByUID: [:], now: { clock.value })
+        let candidate = PDDDiscoveryTimeoutHandoff(taskID: UUID(), uid: "GZC-000001")
+        f.driver.timeoutDiscoveryCandidate = candidate
+        f.scheduler.setDeliveryEnabled(false)
+
+        await f.runTicks(1)
+        XCTAssertTrue(f.driver.timeoutDiscoveryTransfers.isEmpty)
+        f.scheduler.setDeliveryEnabled(true)
+        f.scheduler.requestAXRefresh()
+        await f.runTicks(2)
+
+        XCTAssertEqual(f.driver.timeoutDiscoveryTransfers, [candidate])
+        XCTAssertTrue(f.scheduler.jobs.isEmpty)
+        XCTAssertEqual(f.driver.sendCallCount, 0)
+        XCTAssertTrue(f.generator.targetIDs.isEmpty)
+    }
+
     func testAbsentCustomerReplyExpiresAtTenMinutesWithoutBeingMarkedSent() async throws {
         let f = try CustomerAbsenceFixture()
         defer { f.scheduler.stop(); f.clean() }
@@ -619,6 +638,59 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertTrue(closed.contains("old-message"))
         let log = try String(contentsOf: f.root.appendingPathComponent("logs/automation-steps.jsonl"))
         XCTAssertTrue(log.contains("reply-omitted-customer-absent"))
+    }
+
+    func testPendingCaptureExpiresAfterTenMinutesOfVerifiedAbsenceAcrossRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let locator = PDDConversationLocator(nickname: "gone***")
+        let uid = PDDConversationKey.make(locator: locator)
+        let clock = SchedulerTestClock(Date(timeIntervalSince1970: 100))
+        let store = AutoReplyStore(rootDirectory: root)
+        let driver = ControlledAutoReplyDriver(capturesByUID: [:])
+        let generator = ControlledReplyGenerator(delayNanoseconds: 0)
+        driver.visibleLocators = [.init(nickname: "other***")]
+        var state = AutoReplyPersistentState.empty
+        state.conversationLocatorsByUID[uid] = locator
+        var request = AutoReplyCaptureRequest(uid: uid, kind: .ordinary, baseCursor: .empty, nextAttemptAt: .distantFuture)
+        request.verifiedMessageIDs = ["old"]
+        state.pendingCaptureRequests = [request]
+        try store.save(state)
+
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: generator, store: store, now: { clock.value })
+        scheduler.setDeliveryEnabled(false)
+        scheduler.start()
+        await scheduler.tick()
+        XCTAssertEqual(try store.load().pendingCaptureRequests.first?.customerMissingSince, clock.value)
+        clock.value = Date(timeIntervalSince1970: 400)
+        driver.visibleLocators = nil
+        scheduler.requestAXRefresh()
+        await scheduler.tick()
+        XCTAssertNil(try store.load().pendingCaptureRequests.first?.customerMissingSince)
+
+        let absentSince = Date(timeIntervalSince1970: 500)
+        clock.value = absentSince
+        driver.visibleLocators = [.init(nickname: "other***")]
+        scheduler.requestAXRefresh()
+        await scheduler.tick()
+        clock.value = absentSince.addingTimeInterval(599)
+        scheduler.requestAXRefresh()
+        await scheduler.tick()
+        XCTAssertEqual(try store.load().pendingCaptureRequests.map(\.id), [request.id])
+        scheduler.stop()
+
+        clock.value = absentSince.addingTimeInterval(600)
+        let restarted = try AutoReplyScheduler(driver: driver, generator: generator, store: store, now: { clock.value })
+        defer { restarted.stop() }
+        restarted.setDeliveryEnabled(false)
+        restarted.start()
+        await restarted.tick()
+
+        XCTAssertTrue(try store.load().pendingCaptureRequests.isEmpty)
+        let omitted = try await CustomerTransferPolicyStore.shared.closedMessageIDs(root: root, uid: uid)
+        XCTAssertEqual(omitted, ["old"])
+        XCTAssertTrue(restarted.jobs.isEmpty)
+        XCTAssertTrue(generator.targetIDs.isEmpty)
     }
 
     func testVisibleCustomerReplyDoesNotExpireWhenAnotherChatIsSelected() async throws {
@@ -2526,6 +2598,54 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertEqual(scheduler.jobs.prefix(2).map(\.state), [.completed, .completed])
     }
 
+    func testVerifiedMixedBatchIsPersistedBeforeOpeningMediaAndResumesAfterRestart() async throws {
+        let uid = "GZC-000001"
+        let f = try SchedulerFixture(capturesByUID: [:])
+        let messages = [
+            PDDChatMessage(id: "v1", sender: .customer, content: "[视频]", displayTime: nil, kind: .video, capturedAt: Date(timeIntervalSince1970: 1)),
+            PDDChatMessage(id: "v2", sender: .customer, content: "[视频]", displayTime: nil, kind: .video, capturedAt: Date(timeIntervalSince1970: 2)),
+            PDDChatMessage(id: "s1", sender: .service, content: "welcome dear", displayTime: nil, kind: .text, capturedAt: Date(timeIntervalSince1970: 3)),
+            PDDChatMessage(id: "i1", sender: .customer, content: "[图片]", displayTime: nil, kind: .image, capturedAt: Date(timeIntervalSince1970: 4))
+        ]
+        let timeline = try AutoReplyTimeline.make(messages: messages)
+        f.driver.verifiedCaptures[uid] = AutoReplyCapture(uid: uid, fullHistory: messages,
+            batch: try timeline.freeze(after: .empty), customerCursor: timeline.cursor, unexpectedServiceMessageIDs: [])
+        f.driver.discoveries = [.init(uid: uid, hasUnreadEvidence: true)]
+        let store = AutoReplyStore(rootDirectory: f.root)
+
+        await f.runTicks(2)
+        let pending = try XCTUnwrap(store.load().pendingCaptureRequests.first)
+        XCTAssertEqual(pending.remainingMediaMessageIDs, ["v1", "v2", "i1"])
+        XCTAssertEqual(Set(try CustomerMessageReceipts(root: f.root).receipts(uid: uid).keys), ["v1", "v2", "i1"])
+        XCTAssertTrue(f.driver.mediaCaptureIDs.isEmpty)
+
+        f.scheduler.stop()
+        let replacement = ControlledAutoReplyDriver(capturesByUID: [:])
+        let generator = ControlledReplyGenerator(delayNanoseconds: 0)
+        let scheduler = try AutoReplyScheduler(driver: replacement, generator: generator, store: store)
+        scheduler.start()
+        for _ in 0..<8 where replacement.mediaCaptureIDs.count < 3 { await scheduler.tick() }
+
+        XCTAssertEqual(replacement.mediaCaptureIDs, ["v1", "v2", "i1"])
+        XCTAssertEqual(scheduler.pendingVideoBatchesSnapshot.first?.expectedMessageIDs, ["v1", "v2"])
+        XCTAssertEqual(scheduler.pendingVideoBatchesSnapshot.first?.capture.batch?.customerMessageIDs, ["v1", "v2", "i1"])
+        await scheduler.receiveVideoTransferEvent(.init(
+            uid: uid, messageID: "v2", phase: .readyForGeneration, attachment: videoAttachment(messageID: "v2")
+        ))
+        XCTAssertTrue(scheduler.jobs.isEmpty)
+        await scheduler.receiveVideoTransferEvent(.init(
+            uid: uid, messageID: "v1", phase: .readyForGeneration, attachment: videoAttachment(messageID: "v1")
+        ))
+        XCTAssertEqual(scheduler.jobs.count, 1)
+        XCTAssertEqual(scheduler.jobs.first?.videoAttachments.map(\.messageID), ["v1", "v2"])
+        XCTAssertEqual(scheduler.jobs.first?.capture.imageAttachments.map(\.messageID), ["i1"])
+        for _ in 0..<8 where generator.targetIDs.isEmpty {
+            await scheduler.tick()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(generator.targetIDs, [["v1", "v2", "i1"]])
+    }
+
     func testOrdinaryCaptureFailureDefersDurablyWithoutStarvingOtherUID() async throws {
         let firstUID = "GZC-000001"
         let otherUID = "GZC-000002"
@@ -3823,6 +3943,45 @@ private func makeVideoCapture(
 
 @MainActor
 final class ControlledAutoReplyDriver: AutoReplyAutomationDriver {
+    var timeoutDiscoveryCandidate: PDDDiscoveryTimeoutHandoff?
+    private(set) var timeoutDiscoveryTransfers: [PDDDiscoveryTimeoutHandoff] = []
+
+    func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { timeoutDiscoveryCandidate }
+
+    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult {
+        try lease.validate()
+        XCTAssertEqual(lease.uid, candidate.uid)
+        timeoutDiscoveryTransfers.append(candidate)
+        timeoutDiscoveryCandidate = nil
+        return .transferred(agentLabel: "客服甲")
+    }
+
+    var verifiedCaptures: [String: AutoReplyCapture] = [:]
+    private(set) var mediaCaptureIDs: [String] = []
+
+    func verifiedCapturePriorities(after cursors: [String: AutoReplyCursor]) -> [String: Date] {
+        Dictionary(uniqueKeysWithValues: cursors.keys.filter { verifiedCaptures[$0] != nil }.map { ($0, .distantPast) })
+    }
+
+    func captureVerifiedInbox(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture? {
+        verifiedCaptures.removeValue(forKey: uid)
+    }
+
+    func captureMedia(_ capture: AutoReplyCapture, messageID: String, lease: UIOperationLease) async throws -> AutoReplyCapture {
+        try lease.validate()
+        mediaCaptureIDs.append(messageID)
+        var enriched = capture
+        if capture.batch?.events.contains(where: { $0.messageID == messageID && $0.kind == .video }) == true {
+            enriched.pendingVideoMessageIDs.append(messageID)
+        } else {
+            enriched.imageAttachments.append(.init(messageID: messageID,
+                sourceURL: URL(string: "https://example.invalid/image.png")!,
+                localURL: URL(fileURLWithPath: "/tmp/replay-image.png"),
+                mimeType: "image/png", byteCount: 1, sha256: "replay"))
+        }
+        return enriched
+    }
+
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult {
         XCTAssertFalse(expectedCustomerMessageIDs.isEmpty)

@@ -3,10 +3,18 @@ import Foundation
 @MainActor
 protocol PDDLiveConversationDriving: AnyObject {
     func acknowledgeDiscoveryCapture(_ capture: AutoReplyCapture) throws
+    func acknowledgeOmittedDiscovery(uid: String, messageIDs: Set<String>) throws
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws
     func visibleConversationsSnapshot() -> [PDDConversationLocator]?
     func discover() async throws -> [AutoReplyDiscovery]
+    func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff?
+    func beginDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws
+    func verifyDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff, in tree: PDDAXSemanticTree) throws
+    func finishDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws
     func verifiedTextCaptureUIDs(after cursors: [String: AutoReplyCursor]) -> Set<String>
+    func verifiedCapturePriorities(after cursors: [String: AutoReplyCursor]) -> [String: Date]
+    func captureVerifiedInbox(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture?
+    func captureMedia(_ capture: AutoReplyCapture, messageID: String, lease: UIOperationLease) async throws -> AutoReplyCapture
     func capture(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture
     func capture(
         uid: String, after cursor: AutoReplyCursor, lease: UIOperationLease
@@ -34,9 +42,21 @@ protocol PDDLiveConversationDriving: AnyObject {
 
 extension PDDLiveConversationDriving {
     func acknowledgeDiscoveryCapture(_ capture: AutoReplyCapture) throws {}
+    func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { nil }
+    func beginDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws {
+        throw PDDTransferPrecommitError(detail: "驱动无法核对捕获超时会话")
+    }
+    func verifyDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff, in tree: PDDAXSemanticTree) throws {
+        throw PDDTransferPrecommitError(detail: "驱动无法核对捕获超时会话")
+    }
+    func finishDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws {}
+    func acknowledgeOmittedDiscovery(uid: String, messageIDs: Set<String>) throws {}
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws {}
     func visibleConversationsSnapshot() -> [PDDConversationLocator]? { nil }
     func verifiedTextCaptureUIDs(after cursors: [String: AutoReplyCursor]) -> Set<String> { [] }
+    func verifiedCapturePriorities(after cursors: [String: AutoReplyCursor]) -> [String: Date] { [:] }
+    func captureVerifiedInbox(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture? { nil }
+    func captureMedia(_ capture: AutoReplyCapture, messageID: String, lease: UIOperationLease) async throws -> AutoReplyCapture { capture }
     func capture(
         uid: String, after cursor: AutoReplyCursor, includeImages: Bool,
         onlyVideoMessageID: String?, lease: UIOperationLease
@@ -106,6 +126,9 @@ final class PDDLiveAutoReplyDriver: AutoReplyAutomationDriver {
     func acknowledgeDiscoveryCapture(_ capture: AutoReplyCapture) throws {
         try conversationDriver.acknowledgeDiscoveryCapture(capture)
     }
+    func acknowledgeOmittedDiscovery(uid: String, messageIDs: Set<String>) throws {
+        try conversationDriver.acknowledgeOmittedDiscovery(uid: uid, messageIDs: messageIDs)
+    }
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws {
         try conversationDriver.reconcileVisibleIdentity(in: tree)
     }
@@ -145,6 +168,20 @@ final class PDDLiveAutoReplyDriver: AutoReplyAutomationDriver {
         conversationDriver.verifiedTextCaptureUIDs(after: cursors)
     }
 
+    func verifiedCapturePriorities(after cursors: [String: AutoReplyCursor]) -> [String: Date] {
+        conversationDriver.verifiedCapturePriorities(after: cursors)
+    }
+
+    func captureVerifiedInbox(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture? {
+        try await conversationDriver.captureVerifiedInbox(uid: uid, after: cursor)
+    }
+
+    func captureMedia(_ capture: AutoReplyCapture, messageID: String, lease: UIOperationLease) async throws -> AutoReplyCapture {
+        try await withLease(lease) {
+            try await conversationDriver.captureMedia(capture, messageID: messageID, lease: lease)
+        }
+    }
+
     func capture(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture {
         try await conversationDriver.capture(uid: uid, after: cursor)
     }
@@ -181,6 +218,25 @@ final class PDDLiveAutoReplyDriver: AutoReplyAutomationDriver {
         guard let transferer else { return .failed("当前驱动未配置转人工执行器") }
         return try await withLease(lease) {
             try await transferer.transferToAnyHuman(uid: uid, lease: lease)
+        }
+    }
+
+    func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? {
+        conversationDriver.discoveryTimeoutHandoff()
+    }
+
+    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult {
+        guard let transferer else { return .failed("当前驱动未配置转人工执行器") }
+        return try await withLease(lease) {
+            let result = try await transferer.transferDiscoveryTimeout(uid: candidate.uid, lease: lease) { tree in
+                try self.conversationDriver.verifyDiscoveryTimeoutHandoff(candidate, in: tree)
+            } beforeInvokingTransfer: {
+                try self.conversationDriver.beginDiscoveryTimeoutHandoff(candidate)
+            }
+            if case .transferred = result {
+                try conversationDriver.finishDiscoveryTimeoutHandoff(candidate)
+            }
+            return result
         }
     }
 

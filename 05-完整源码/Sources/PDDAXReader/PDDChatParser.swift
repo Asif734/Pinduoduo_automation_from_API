@@ -9,6 +9,49 @@ enum PDDChatParser {
         return PDDChatParseResult(messages: messages, diagnostics: diagnostics)
     }
 
+    static func customerMessageIDs(in root: AXNodeSnapshot) -> Set<String> {
+        var ids = Set(parse(root: root).messages.filter { $0.sender == .customer }.map(\.id))
+        if let id = emptyCustomerTailID(in: root) { ids.insert(id) }
+        return ids
+    }
+
+    /// PDD can expose a real customer bubble while omitting its content.
+    /// Its native ID is usable for identity even before the body is readable.
+    static func emptyCustomerTailID(in root: AXNodeSnapshot) -> String? {
+        func lastBubble(in node: AXNodeSnapshot) -> AXNodeSnapshot? {
+            if node.domClasses.contains("onemsg") {
+                return containsClass("buyer-item", in: node) || containsClass("cs-item", in: node) ? node : nil
+            }
+            return node.children.reversed().lazy.compactMap { lastBubble(in: $0) }.first
+        }
+        let prefix = "middlePanel_list_"
+        guard let bubble = lastBubble(in: root),
+              containsClass("buyer-item", in: bubble), !containsClass("cs-item", in: bubble),
+              let id = bubble.attribute(named: "AXDOMIdentifier"), id.hasPrefix(prefix),
+              case .failure = parseMessage(bubble, capturedAt: .distantPast) else { return nil }
+        let suffix = id.dropFirst(prefix.count)
+        guard suffix.count == 13, suffix.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return id
+    }
+
+    static func isEmojiPreview(_ value: String) -> Bool {
+        if value.hasPrefix("["), value.hasSuffix("]") {
+            let nonEmoji: Set<String> = [
+                "图片", "视频", "语音", "音频", "文件", "链接", "商品", "商品卡片",
+                "订单", "订单卡片", "订单消息", "卡片", "位置", "红包", "系统消息", "撤回消息"
+            ]
+            return value.dropLast().split(separator: "]", omittingEmptySubsequences: false).allSatisfy { part in
+                let label = part.dropFirst()
+                return part.hasPrefix("[") && !label.isEmpty && label.count <= 24
+                    && label.allSatisfy(\.isLetter) && !nonEmoji.contains(String(label))
+            }
+        }
+        return !value.isEmpty && value.allSatisfy { character in
+            character.unicodeScalars.contains { $0.properties.isEmoji && $0.value > 0x7F }
+                || character.unicodeScalars.contains { $0.value == 0x20E3 }
+        }
+    }
+
     private static func visit(
         _ node: AXNodeSnapshot,
         capturedAt: Date,
@@ -54,11 +97,15 @@ enum PDDChatParser {
 
         var contentRoots: [AXNodeSnapshot] = []
         collectContentRoots(in: node, into: &contentRoots)
-        if contentRoots.isEmpty, containsExplicitVideo(in: node) {
-            contentRoots = [node]
+        if contentRoots.isEmpty {
+            if containsExplicitVideo(in: node) {
+                contentRoots = [node]
+            } else {
+                collectInlineEmoji(in: node, into: &contentRoots)
+            }
         }
         let isVideo = contentRoots.contains { containsVideo(in: $0) }
-        let isImage = !isVideo && contentRoots.contains { containsClass("image-msg", in: $0) }
+        let isImage = !isVideo && contentRoots.contains(where: containsPhoto)
 
         var values: [String] = []
         var hasLink = false
@@ -118,6 +165,7 @@ enum PDDChatParser {
         var hasDuration = false
         func scan(_ current: AXNodeSnapshot) {
             if current.role.caseInsensitiveCompare("AXImage") == .orderedSame,
+               !isInlineEmoji(current),
                !current.domClasses.contains(where: { $0.lowercased().contains("avatar") }) {
                 hasThumbnail = true
             }
@@ -131,6 +179,86 @@ enum PDDChatParser {
         }
         scan(node)
         return hasThumbnail && hasDuration
+    }
+
+    static func isInlineEmoji(role: String, classes: Set<String>) -> Bool {
+        role == "AXImage" && !classes.isDisjoint(with: ["emojione", "emoji", "emoticon"])
+    }
+
+    private static func isInlineEmoji(_ node: AXNodeSnapshot) -> Bool {
+        guard node.role == "AXImage" else { return false }
+        return isInlineEmoji(role: node.role, classes: node.domClasses)
+            || node.attribute(named: "AXURL").map(isEmojiAssetURL) == true
+    }
+
+    private static func collectInlineEmoji(in node: AXNodeSnapshot, into result: inout [AXNodeSnapshot]) {
+        if isInlineEmoji(node) {
+            result.append(node)
+        } else {
+            for child in node.children { collectInlineEmoji(in: child, into: &result) }
+        }
+    }
+
+    private static func containsPhoto(_ node: AXNodeSnapshot) -> Bool {
+        if node.domClasses.contains("image-msg") {
+            var foundEmoji = false
+            var foundOtherImage = false
+            func scan(_ current: AXNodeSnapshot) {
+                if current.role == "AXImage" {
+                    if isInlineEmoji(current) { foundEmoji = true }
+                    else { foundOtherImage = true }
+                }
+                for child in current.children { scan(child) }
+            }
+            scan(node)
+            return !foundEmoji || foundOtherImage
+        }
+        return node.children.contains(where: containsPhoto)
+    }
+
+    private static func emojiAssetURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host?.lowercased() == "commimg.pddpic.com", url.user == nil, url.password == nil,
+              url.path.hasPrefix("/upload/emojione/") else { return nil }
+        return url
+    }
+
+    static func isEmojiAssetURL(_ raw: String) -> Bool {
+        emojiAssetURL(raw) != nil
+    }
+
+    private static func emojiFromAsset(_ raw: String) -> String? {
+        guard let url = emojiAssetURL(raw) else { return nil }
+        let parts = url.deletingPathExtension().lastPathComponent.split(separator: "-")
+        let scalars = parts.compactMap { UInt32($0, radix: 16).flatMap(UnicodeScalar.init) }
+        guard scalars.count == parts.count, scalars.contains(where: { $0.properties.isEmoji }) else { return nil }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    private static func inlineEmojiText(_ node: AXNodeSnapshot) -> String {
+        for key in ["AXDescription", "AXTitle", "AXValue"] {
+            if let raw = node.attribute(named: key) {
+                let label = normalize(raw)
+                if !label.isEmpty, !looksLikeURL(label), !label.hasPrefix("/") { return label }
+            }
+        }
+        return node.attribute(named: "AXURL").flatMap(emojiFromAsset) ?? "[表情]"
+    }
+
+    // Preserve the exact representation already recorded for emoji rows.
+    // Changing a recorded row would invalidate the local cursor and hosted history.
+    static func shouldPreserveRecordedEmoji(_ previous: PDDChatMessage, of observed: PDDChatMessage) -> Bool {
+        guard previous.sender == observed.sender else { return false }
+        if previous.fromEmojiPreview == true { return observed.kind == .text }
+        guard previous.kind == .link,
+              previous.content.contains("/upload/emojione/"), observed.kind.supportsAXTextFragmentReordering else { return false }
+        let previousFragments = previous.content.components(separatedBy: "\n")
+        let remaining = previousFragments.filter { !isEmojiAssetURL($0) }
+        guard remaining.count < previousFragments.count else { return false }
+        let body = remaining.isEmpty
+            ? previousFragments.compactMap(emojiFromAsset).joined(separator: "\n")
+            : remaining.joined(separator: "\n")
+        return PDDMessageBodyText.sameAXTextFragments(body, observed.content)
     }
 
     private static func imageCaption(in node: AXNodeSnapshot) -> String? {
@@ -198,6 +326,10 @@ enum PDDChatParser {
         values: inout [String],
         hasLink: inout Bool
     ) {
+        if isInlineEmoji(node) {
+            values.append(inlineEmojiText(node))
+            return
+        }
         let allowedNames: Set<String> = ["AXValue", "AXTitle", "AXDescription", "AXURL"]
         for (name, rawValue) in node.attributes where allowedNames.contains(name) {
             let value = normalize(rawValue)

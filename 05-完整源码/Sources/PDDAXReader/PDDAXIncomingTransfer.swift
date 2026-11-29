@@ -49,15 +49,32 @@ enum PDDAXIncomingTransfer {
         return name.isEmpty ? nil : name
     }
 
-    static func latestTransferRecipient(in root: AXNodeSnapshot) -> String? {
+    struct TransferNotice: Hashable {
+        let recipient: String
+        let marker: String
+        let hasStableID: Bool
+    }
+
+    static func transferNotices(in root: AXNodeSnapshot, rowID: String? = nil) -> [TransferNotice] {
         if root.domClasses.contains(where: {
             $0.contains("chat-item-box") || ["buyer-item", "cs-item"].contains($0)
-        }) { return nil }
-        if root.domClasses.contains("onemsg"), !PDDChatParser.parse(root: root).messages.isEmpty { return nil }
+        }) { return [] }
+        var rowID = rowID
+        if root.domClasses.contains("onemsg") {
+            guard PDDChatParser.parse(root: root).messages.isEmpty else { return [] }
+            rowID = root.attribute(named: "AXDOMIdentifier") ?? rowID
+        }
         if root.role == "AXStaticText",
            let text = root.attribute(named: "AXValue") ?? root.attribute(named: "AXTitle"),
-           let target = recipient(text) { return target }
-        return root.children.reversed().compactMap { latestTransferRecipient(in: $0) }.first
+           let target = recipient(text) {
+            let stableID = root.attribute(named: "AXDOMIdentifier") ?? rowID
+            return [.init(recipient: target, marker: stableID ?? text, hasStableID: stableID != nil)]
+        }
+        return root.children.flatMap { transferNotices(in: $0, rowID: rowID) }
+    }
+
+    static func latestTransferRecipient(in root: AXNodeSnapshot) -> String? {
+        transferNotices(in: root).last?.recipient
     }
 
     static func currentAgent(in root: AXNodeSnapshot) -> String? {

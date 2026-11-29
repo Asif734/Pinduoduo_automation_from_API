@@ -8,9 +8,18 @@ protocol PDDLiveConversationTransferring: AnyObject {
     ) async throws -> AutoReplyTransferResult
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult
+    func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
+                                  verify: @escaping (PDDAXSemanticTree) throws -> Void,
+                                  beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult
 }
 
 extension PDDLiveConversationTransferring {
+    func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
+                                  verify: @escaping (PDDAXSemanticTree) throws -> Void,
+                                  beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult {
+        .failed("转接执行器无法核对捕获超时会话")
+    }
+
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult {
         .failed("转接执行器无法核对托管失败批次")
@@ -51,12 +60,19 @@ enum PDDConversationTransferError: LocalizedError {
 
 @MainActor
 final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
+    private struct RotationPosition: Codable {
+        let account: String
+        let index: Int
+    }
+
     private let backend: any PDDAXBackend
     private let opener: any PDDConversationOpening
     private let clicker: any PDDTransferClicking
     private let sleep: @MainActor (TimeInterval) async throws -> Void
     private let logRoot: URL?
     private let menuSubmitter: any PDDTransferMenuSubmitting
+    private let rotationURL: URL?
+    private var lastConfirmedRecipient: RotationPosition?
 
     init(
         backend: any PDDAXBackend,
@@ -73,6 +89,15 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         self.clicker = clicker
         self.sleep = sleep
         self.logRoot = logRoot
+        let rotationURL = logRoot?.appendingPathComponent("transfer-rotation.json")
+        self.rotationURL = rotationURL
+        if let rotationURL, FileManager.default.fileExists(atPath: rotationURL.path) {
+            do {
+                lastConfirmedRecipient = try JSONDecoder().decode(RotationPosition.self, from: Data(contentsOf: rotationURL))
+            } catch {
+                AutomationStepLog.record(root: logRoot, uid: nil, step: "transfer-rotation-load-failed", detail: error.localizedDescription)
+            }
+        }
         self.menuSubmitter = menuSubmitter ?? PDDTransferMenuSubmitter(
             backend: backend, clicker: clicker, logRoot: logRoot, sleep: sleep)
     }
@@ -80,9 +105,9 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
     func transferToAnyHuman(
         uid: String, lease: UIOperationLease
     ) async throws -> AutoReplyTransferResult {
-        AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-open-started", detail: "target=after-sales")
+        AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-open-started", detail: "routing=rotation")
         do {
-            return try await transferToAfterSales(uid: uid, expectedTargets: nil, lease: lease)
+            return try await transferInRotation(uid: uid, expectedTargets: nil, lease: lease)
         } catch {
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-error", detail: error.localizedDescription)
             throw error
@@ -93,20 +118,35 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult {
         guard !expectedCustomerMessageIDs.isEmpty else { return .failed("缺少待转接的客户消息") }
         do {
-            return try await transferToAfterSales(uid: uid, expectedTargets: expectedCustomerMessageIDs, lease: lease)
+            return try await transferInRotation(uid: uid, expectedTargets: expectedCustomerMessageIDs, lease: lease)
         } catch let error as PDDHostedTransferAlreadyAnswered {
             return .failed(error.localizedDescription)
         }
     }
 
-    private func transferToAfterSales(uid: String, expectedTargets: Set<String>?,
-                                      lease: UIOperationLease) async throws -> AutoReplyTransferResult {
+    func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
+                                  verify: @escaping (PDDAXSemanticTree) throws -> Void,
+                                  beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult {
+        try await transferInRotation(uid: uid, expectedTargets: nil, lease: lease,
+            verify: verify, beforeInvokingTransfer: beforeInvokingTransfer)
+    }
+
+    private func transferInRotation(uid: String, expectedTargets: Set<String>?,
+                                    lease: UIOperationLease,
+                                    verify: ((PDDAXSemanticTree) throws -> Void)? = nil,
+                                    beforeInvokingTransfer: (() throws -> Void)? = nil) async throws -> AutoReplyTransferResult {
         try lease.validate()
         var tree: PDDAXSemanticTree
         do {
             try await backend.prepareForeground()
             try lease.validate()
-            if let expectedTargets {
+            if let verify {
+                tree = try backend.readSemanticTree()
+                guard !PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else {
+                    throw PDDTransferPrecommitError(detail: "转移弹窗已打开，无法安全确认来源")
+                }
+                try verify(tree)
+            } else if let expectedTargets {
                 tree = try await opener.openAndResolve(uid: uid, expectedCustomerMessageIDs: expectedTargets)
             } else {
                 tree = try await opener.openAndResolve(uid: uid)
@@ -117,9 +157,11 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         try lease.validate()
 
         if let expectedTargets { try verifyHostedTransferTargets(expectedTargets, in: tree) }
+        var priorNotices = noticeCounts(in: tree)
 
+        try beforeInvokingTransfer?()
         if !PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) {
-            tree = try await openDialog(uid: uid, initial: tree, expectedTargets: expectedTargets, lease: lease)
+            tree = try await openDialog(uid: uid, initial: tree, expectedTargets: expectedTargets, lease: lease, verify: verify)
         }
         AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-dialog-opened")
         defer {
@@ -151,15 +193,20 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         var attemptedLabels = Set<String>()
         while true {
             try lease.validate()
-            let actions = try PDDAXControlSelection.afterSalesTransferActions(in: tree.nodes)
-            AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-after-sales-candidates",
+            try verify?(tree)
+            let actions = try PDDAXControlSelection.eligibleTransferActions(in: tree.nodes)
+            AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-rotation-candidates",
                 detail: actions.map(\.agentLabel).joined(separator: ","))
-            guard let action = actions.first(where: { !attemptedLabels.contains($0.agentLabel) }) else {
-                let reason = actions.isEmpty ? "未找到标注售后/After-sales的接收客服，未转移给其他分组"
-                    : "已尝试全部售后客服，均未确认转移成功"
+            let start = nextRecipientIndex(in: actions)
+            let index = (start..<actions.count).first { !attemptedLabels.contains(actions[$0].agentLabel) }
+                ?? (0..<start).first { !attemptedLabels.contains(actions[$0].agentLabel) }
+            guard let index else {
+                let reason = actions.isEmpty ? "未找到可转移的客服账号"
+                    : "已尝试全部可转移客服，均未确认转移成功"
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-failed", detail: reason)
                 return .failed(reason)
             }
+            let action = actions[index]
             attemptedLabels.insert(action.agentLabel)
             guard isUsable(action.frame) else {
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-invalid-recipient-frame", detail: action.agentLabel)
@@ -168,11 +215,13 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
 
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-recipient-selected", detail: action.agentLabel)
             guard let control = tree.nodes.first(where: { $0.id == action.controlID }) else {
-                throw PDDAXSelectionError.missing("售后客服转移控件")
+                throw PDDAXSelectionError.missing("客服转移控件")
             }
+            priorNotices.merge(noticeCounts(in: tree), uniquingKeysWith: max)
             try press(control, uid: uid, step: "transfer-recipient-clicked")
             try await sleep(0.15)
             try lease.validate()
+            if let verify { try verify(backend.readSemanticTree()) }
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started", detail: action.agentLabel)
             do {
                 try await menuSubmitter.submit(uid: uid, anchor: action.frame, lease: lease)
@@ -180,23 +229,47 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-control-failed",
                     detail: "recipient=\(action.agentLabel) \(error.localizedDescription)")
                 // Observe the result before any other recipient is attempted: a menu item may submit directly.
-                let result = try await waitForTransferResult(recipient: action.agentLabel, lease: lease)
-                if result.succeeded { return .transferred(agentLabel: action.agentLabel) }
+                let result = try await waitForTransferResult(recipient: action.agentLabel, priorNotices: priorNotices, lease: lease)
+                if result.succeeded {
+                    return confirmTransfer(uid: uid, account: action.agentLabel, at: index)
+                }
                 // An unresolved menu must never fall through into another recipient's controls.
                 return .failed("无法定位转移确认控件：\(error.localizedDescription)")
             }
 
-            let confirmation = try await waitForTransferResult(recipient: action.agentLabel, lease: lease)
+            let confirmation = try await waitForTransferResult(recipient: action.agentLabel, priorNotices: priorNotices, lease: lease)
             if confirmation.succeeded {
-                AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-confirmed", detail: action.agentLabel)
-                return .transferred(agentLabel: action.agentLabel)
+                return confirmTransfer(uid: uid, account: action.agentLabel, at: index)
             }
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-not-confirmed", detail: action.agentLabel)
             if !PDDAXControlSelection.isTransferDialogVisible(in: confirmation.tree.nodes) {
-                return .failed("转移弹窗已关闭，但未确认接收客服为选定售后人员；停止进一步转移")
+                return .failed("转移弹窗已关闭，但未确认接收客服为选定客服；停止进一步转移")
             }
             tree = confirmation.tree
         }
+    }
+
+    private func nextRecipientIndex(in actions: [PDDOrdinaryTransferAction<AXElementToken>]) -> Int {
+        guard !actions.isEmpty, let lastConfirmedRecipient else { return 0 }
+        if let index = actions.firstIndex(where: { $0.agentLabel == lastConfirmedRecipient.account }) {
+            return (index + 1) % actions.count
+        }
+        // If the previous recipient left the list, start at its former slot.
+        return max(0, lastConfirmedRecipient.index) % actions.count
+    }
+
+    private func confirmTransfer(uid: String, account: String, at index: Int) -> AutoReplyTransferResult {
+        let position = RotationPosition(account: account, index: index)
+        lastConfirmedRecipient = position
+        if let rotationURL {
+            do {
+                try JSONEncoder().encode(position).write(to: rotationURL, options: .atomic)
+            } catch {
+                AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-rotation-save-failed", detail: error.localizedDescription)
+            }
+        }
+        AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-confirmed", detail: account)
+        return .transferred(agentLabel: account)
     }
 
     private func verifyHostedTransferTargets(_ expectedTargets: Set<String>, in tree: PDDAXSemanticTree) throws {
@@ -211,7 +284,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
     }
 
     private func openDialog(uid: String, initial: PDDAXSemanticTree, expectedTargets: Set<String>?,
-                            lease: UIOperationLease) async throws -> PDDAXSemanticTree {
+                            lease: UIOperationLease, verify: ((PDDAXSemanticTree) throws -> Void)?) async throws -> PDDAXSemanticTree {
         var tree = initial
         for attempt in 1...3 {
             try lease.validate()
@@ -220,7 +293,9 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                 try lease.validate()
                 tree = try backend.readSemanticTree()
                 if PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) { return tree }
-                if let expectedTargets {
+                if let verify {
+                    try verify(tree)
+                } else if let expectedTargets {
                     tree = try await opener.openAndResolve(uid: uid, expectedCustomerMessageIDs: expectedTargets)
                     try verifyHostedTransferTargets(expectedTargets, in: tree)
                 } else {
@@ -280,16 +355,26 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         }
     }
 
+    private func noticeCounts(in tree: PDDAXSemanticTree) -> [PDDAXIncomingTransfer.TransferNotice: Int] {
+        Dictionary(PDDAXIncomingTransfer.transferNotices(in: tree.rootSnapshot).map { ($0, 1) }, uniquingKeysWith: +)
+    }
+
     private func waitForTransferResult(
         recipient: String,
+        priorNotices: [PDDAXIncomingTransfer.TransferNotice: Int],
         lease: UIOperationLease
     ) async throws -> (succeeded: Bool, tree: PDDAXSemanticTree) {
         var latest = try backend.readSemanticTree()
         for _ in 0..<10 {
             try lease.validate()
-            if !PDDAXControlSelection.isTransferDialogVisible(in: latest.nodes),
-               PDDAXIncomingTransfer.latestTransferRecipient(in: latest.rootSnapshot) == recipient {
-                return (true, latest)
+            if !PDDAXControlSelection.isTransferDialogVisible(in: latest.nodes) {
+                let notices = PDDAXIncomingTransfer.transferNotices(in: latest.rootSnapshot)
+                if let notice = notices.last, notice.recipient == recipient {
+                    let priorCount = priorNotices[notice] ?? 0
+                    if priorCount == 0 || (!notice.hasStableID && notices.filter { $0 == notice }.count > priorCount) {
+                        return (true, latest)
+                    }
+                }
             }
             try await sleep(0.1)
             latest = try backend.readSemanticTree()

@@ -23,7 +23,7 @@ final class PDDAXControlSelectionTests: XCTestCase {
             node("text", parent: "control", role: "AXStaticText", value: "转移", frame: .init(x: 500, y: 200, width: 30, height: 20)),
             node("offscreen", parent: "row", role: "AXGroup", value: "转移")
         ]
-        XCTAssertEqual(try PDDAXControlSelection.afterSalesTransferActions(in: nodes).map(\.controlID), ["control"])
+        XCTAssertEqual(try PDDAXControlSelection.eligibleTransferActions(in: nodes).map(\.controlID), ["control"])
     }
 
     func testExcludesMainAccountEvenWhenItsRowContainsAfterSalesText() throws {
@@ -49,8 +49,8 @@ final class PDDAXControlSelectionTests: XCTestCase {
                      frame: .init(x: 500, y: 140 + 40 * index, width: 48, height: 24))
             ]
         }
-        let eligible = try PDDAXControlSelection.afterSalesTransferActions(in: nodes)
-        XCTAssertEqual(eligible.map(\.agentLabel), ["格志打印小赵", "格志打印机小七", "格志打印机西西"])
+        let eligible = try PDDAXControlSelection.eligibleTransferActions(in: nodes)
+        XCTAssertEqual(eligible.map(\.agentLabel), ["格志打印小赵", "格志打印机小七", "格志打印机西西", "格志打印机初一"])
     }
 
     func testSelectsOnlyComposerUnderChatPanel() throws {

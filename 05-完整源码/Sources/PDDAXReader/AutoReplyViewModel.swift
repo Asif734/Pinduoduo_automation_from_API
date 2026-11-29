@@ -92,8 +92,11 @@ final class AutoReplyViewModel: ObservableObject {
     @Published private(set) var compatibilityReport: PDDCompatibilityReport?
     @Published private(set) var logActionMessage: String?
     @Published private(set) var isManagingLogs = false
+    @Published private(set) var isResettingData = false
 
-    var canStart: Bool { compatibilityReport?.overallStatus != .fail }
+    var canStart: Bool {
+        !isResettingData && !(runtime is UnavailableAutoReplyRuntime) && compatibilityReport?.overallStatus != .fail
+    }
     var canStop: Bool { desiredRunning || isRunning }
     var needsHostedAPIKey: Bool { (try? PinduoduoV2EnvironmentCredentialProvider().apiKey()) == nil }
 
@@ -131,6 +134,7 @@ final class AutoReplyViewModel: ObservableObject {
     private let diskHealthChecker: (any AutoReplyDiskHealthChecking)?
     private let compatibilityCheck: @MainActor () async -> PDDCompatibilityReport
     private let startupPrewarm: (@Sendable () async throws -> Void)?
+    private let relaunchForReset: @MainActor () throws -> Void
     private var loopTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
     private var prewarmTask: Task<Void, Never>?
@@ -158,6 +162,7 @@ final class AutoReplyViewModel: ObservableObject {
         compatibilityCheck: @escaping @MainActor () async -> PDDCompatibilityReport = {
             await PDDCompatibilityChecker.check()
         },
+        relaunchForReset: @escaping @MainActor () throws -> Void = { try AutoReplyDataReset.relaunch() },
         permissionPrompt: @escaping @Sendable () -> Bool = {
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             return AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
@@ -173,6 +178,7 @@ final class AutoReplyViewModel: ObservableObject {
         self.runIntentStore = runIntentStore
         self.diskHealthChecker = diskHealthChecker
         self.startupPrewarm = startupPrewarm
+        self.relaunchForReset = relaunchForReset
         self.compatibilityCheck = compatibilityCheck
         self.axNotificationListener = axNotificationListener ?? AXNotificationWakeup(logRoot: identity.dataRoot)
         self.runtime.onStateChange = { [weak self] in self?.refreshSnapshot() }
@@ -185,19 +191,24 @@ final class AutoReplyViewModel: ObservableObject {
     convenience init() {
         let mode = PDDAppMode(bundleIdentifier: Bundle.main.bundleIdentifier)
         let identity = PDDRuntimeIdentity.forMode(mode)
+        let lock = AutoReplySessionLock(lockURLs: identity.sessionLockURLs)
         do {
+            if try AutoReplyDataReset(root: identity.dataRoot).applyIfRequested(lock: lock) {
+                URLCache.shared.removeAllCachedResponses()
+                UserDefaults.standard.removePersistentDomain(forName: identity.bundleIdentifier)
+            }
             let assembly = try Self.makeLiveRuntime(identity: identity)
             self.init(
                 runtime: assembly.runtime,
                 identity: identity,
-                sessionLock: AutoReplySessionLock(lockURLs: identity.sessionLockURLs),
+                sessionLock: lock,
                 runIntentStore: AutoReplyRunIntentStore(rootDirectory: identity.dataRoot),
                 diskHealthChecker: AutoReplyDiskHealthChecker(rootDirectory: identity.dataRoot),
                 startupPrewarm: { try await assembly.prewarmer.prepare() }
             )
         } catch {
             let unavailable = UnavailableAutoReplyRuntime()
-            self.init(runtime: unavailable, identity: identity)
+            self.init(runtime: unavailable, identity: identity, sessionLock: lock)
             status = BilingualText.lines("初始化失败：\(error.localizedDescription)", "Initialization failed: \(error.localizedDescription)")
         }
     }
@@ -226,7 +237,7 @@ final class AutoReplyViewModel: ObservableObject {
     }
 
     func viewAppeared() {
-        guard !handledInitialAppearance else { return }
+        guard !handledInitialAppearance, !(runtime is UnavailableAutoReplyRuntime) else { return }
         handledInitialAppearance = true
         desiredRunning = false
         do {
@@ -247,7 +258,7 @@ final class AutoReplyViewModel: ObservableObject {
     }
 
     func start() {
-        guard !isRunning else { return }
+        guard !isRunning, !isResettingData else { return }
         guard canStart else {
             status = BilingualText.lines("兼容性检查未通过；请修复失败项后重新检查", "Compatibility check failed; fix the failed items and check again")
             return
@@ -350,6 +361,10 @@ final class AutoReplyViewModel: ObservableObject {
     }
 
     func stop() {
+        stop(releasingSessionLock: true)
+    }
+
+    private func stop(releasingSessionLock: Bool) {
         desiredRunning = false
         recoveryTask?.cancel()
         recoveryTask = nil
@@ -367,8 +382,30 @@ final class AutoReplyViewModel: ObservableObject {
         loopTask = nil
         runtime.stop()
         axNotificationListener.stop()
-        sessionLock.release()
+        if releasingSessionLock { sessionLock.release() }
         refreshSnapshot()
+    }
+
+    func resetAutomationData() {
+        guard !isResettingData, !isManagingLogs else { return }
+        let reset = AutoReplyDataReset(root: identity.dataRoot)
+        isResettingData = true
+        do {
+            guard try sessionLock.acquire() else { throw AutoReplyDataReset.ResetError.anotherInstanceRunning }
+            stop(releasingSessionLock: false)
+            try reset.request()
+            status = BilingualText.lines("正在重置自动化数据并重新启动…", "Resetting automation data and reopening…")
+            do {
+                try relaunchForReset()
+            } catch {
+                try reset.cancelRequest()
+                throw error
+            }
+        } catch {
+            sessionLock.release()
+            isResettingData = false
+            status = BilingualText.lines("重置失败：\(error.localizedDescription)", "Reset failed: \(error.localizedDescription)")
+        }
     }
 
     func setDryRun(_ enabled: Bool) {
@@ -426,7 +463,7 @@ final class AutoReplyViewModel: ObservableObject {
     }
 
     func downloadLogs() async {
-        guard !isManagingLogs else { return }
+        guard !isManagingLogs, !isResettingData else { return }
         isManagingLogs = true
         defer { isManagingLogs = false }
 
@@ -456,7 +493,7 @@ final class AutoReplyViewModel: ObservableObject {
     }
 
     func deleteLogs() async {
-        guard !isManagingLogs else { return }
+        guard !isManagingLogs, !isResettingData else { return }
         isManagingLogs = true
         defer { isManagingLogs = false }
 
@@ -577,7 +614,7 @@ final class AutoReplyViewModel: ObservableObject {
         )
         try CustomerMessageReceipts(root: root).prepare()
         AutomationStepLog.record(root: root, uid: nil, step: "runtime-created",
-            detail: "version=\(AppBuildInfo.versionLabel); generation=pinduoduo-v2-hosted; store=pinduoduo-default; incoming-transfer=contextual-reply; outgoing-transfer=after-sales-only; message-receipts=enabled")
+            detail: "version=\(AppBuildInfo.versionLabel); generation=pinduoduo-v2-hosted; store=pinduoduo-default; incoming-transfer=contextual-reply; outgoing-transfer=rotation; message-receipts=enabled")
         let sink = AutoReplyVideoSchedulerSink(scheduler: scheduler)
         Task {
             await videoRelay.install { event in

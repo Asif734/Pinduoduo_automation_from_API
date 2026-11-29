@@ -22,6 +22,7 @@ struct PDDAXCaptureDiagnostic: Codable {
             role = node.role
             attributes = Dictionary(node.attributes.filter {
                 ["AXValue", "AXTitle", "AXDescription", "AXDOMClassList", "AXDOMIdentifier", "ChromeAXNodeId"].contains($0.0)
+                    || ($0.0 == "AXURL" && !$0.1.contains("?") && PDDChatParser.isEmojiAssetURL($0.1))
             }, uniquingKeysWith: { first, _ in first })
             actions = node.actions
             children = node.children.map(Snapshot.init)

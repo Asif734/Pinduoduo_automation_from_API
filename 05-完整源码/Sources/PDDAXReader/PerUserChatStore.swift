@@ -222,6 +222,7 @@ struct PerUserChatStore {
         for message in messages {
             if let index = indexes[message.id] {
                 let previous = merged[index]
+                if PDDChatParser.shouldPreserveRecordedEmoji(previous, of: message) { continue }
                 if fileName == "history-ax-first.jsonl", previous.sender == .customer, message.sender == .customer,
                    previous.kind == message.kind, message.kind.supportsAXTextFragmentReordering,
                    previous.content != message.content,
@@ -237,7 +238,8 @@ struct PerUserChatStore {
                         content: message.content,
                         displayTime: message.displayTime,
                         kind: message.kind,
-                        capturedAt: previous.capturedAt
+                        capturedAt: previous.capturedAt,
+                        fromEmojiPreview: message.fromEmojiPreview
                     )
                 }
             } else {

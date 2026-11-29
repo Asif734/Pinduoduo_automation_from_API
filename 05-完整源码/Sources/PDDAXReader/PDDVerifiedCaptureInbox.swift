@@ -11,6 +11,7 @@ struct PDDVerifiedCaptureInbox {
         var unread: Bool
         var capturedAt: Date
         var acknowledged: Bool? = nil
+        var firstUnreadCustomerID: String? = nil
     }
     let root: URL
     private var directory: URL { root.appendingPathComponent("capture-inbox", isDirectory: true) }
@@ -42,8 +43,12 @@ struct PDDVerifiedCaptureInbox {
     func stage(uid: String, locator: PDDConversationLocator, messages: [PDDChatMessage],
                snapshot: AXNodeSnapshot, unread: Bool, at date: Date) throws {
         let old = try load(uid: uid)
+        let unreadStart = (messages.lastIndex { $0.sender == .service } ?? -1) + 1
+        let firstUnreadCustomerID = old?.firstUnreadCustomerID
+            ?? (unread ? messages.dropFirst(unreadStart).first { $0.sender == .customer }?.id : nil)
         let entry = Entry(uid: uid, locator: locator, messages: Self.merging(old?.messages ?? [], messages),
-            snapshot: .init(snapshot), unread: unread || old?.unread == true, capturedAt: date)
+            snapshot: .init(snapshot), unread: unread || old?.unread == true, capturedAt: old?.capturedAt ?? date,
+            firstUnreadCustomerID: firstUnreadCustomerID)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try JSONEncoder().encode(entry).write(to: url(uid), options: .atomic)
     }
@@ -54,12 +59,22 @@ struct PDDVerifiedCaptureInbox {
         entry.acknowledged = true
         try JSONEncoder().encode(entry).write(to: url(uid), options: .atomic)
     }
-    static func merging(_ previous: [PDDChatMessage], _ observed: [PDDChatMessage]) -> [PDDChatMessage] {
+    static func merging(
+        _ previous: [PDDChatMessage], _ observed: [PDDChatMessage], preservingRecordedEmoji: Bool = false
+    ) -> [PDDChatMessage] {
         var result = previous
         var index = Dictionary(uniqueKeysWithValues: previous.enumerated().map { ($0.element.id, $0.offset) })
         for message in observed {
-            if let slot = index[message.id] { result[slot] = message }
-            else { index[message.id] = result.count; result.append(message) }
+            if let slot = index[message.id] {
+                if (preservingRecordedEmoji || result[slot].fromEmojiPreview == true),
+                   PDDChatParser.shouldPreserveRecordedEmoji(result[slot], of: message) {
+                    continue
+                }
+                result[slot] = message
+            } else {
+                index[message.id] = result.count
+                result.append(message)
+            }
         }
         return result
     }

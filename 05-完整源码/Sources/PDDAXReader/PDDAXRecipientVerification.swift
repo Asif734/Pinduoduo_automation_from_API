@@ -33,9 +33,7 @@ enum PDDAXRecipientVerification {
         // Actual customer message IDs survive masked-name changes. A
         // contradictory stable ID or multiple active rows above still vetoes
         // this evidence; display-name mismatches alone must not veto it.
-        let actualIDs = Set(PDDChatParser.parse(root: tree.rootSnapshot).messages.filter {
-            $0.sender == .customer
-        }.map(\.id))
+        let actualIDs = PDDChatParser.customerMessageIDs(in: tree.rootSnapshot)
         if !actualIDs.isDisjoint(with: expectedAXMessageIDs) { return "ax-customer-message-id" }
         if let snapshotCurrent, let semanticCurrent,
            snapshotCurrent.normalizedNickname != semanticCurrent.normalizedNickname { return nil }

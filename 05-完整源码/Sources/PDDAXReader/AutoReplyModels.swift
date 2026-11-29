@@ -399,6 +399,12 @@ struct AutoReplyCaptureRequest: Codable, Equatable, Sendable, Identifiable {
     let sourceJobID: UUID?
     let videoMessageID: String?
     var nextAttemptAt: Date?
+    var failureCount: Int? = nil
+    var customerMissingSince: Date? = nil
+    var verifiedMessageIDs: Set<String>? = nil
+    var stagedCapture: AutoReplyCapture? = nil
+    var stagedCaptureAt: Date? = nil
+    var remainingMediaMessageIDs: [String]? = nil
 
     init(
         id: UUID = UUID(),
@@ -418,6 +424,10 @@ struct AutoReplyCaptureRequest: Codable, Equatable, Sendable, Identifiable {
         self.sourceJobID = sourceJobID
         self.videoMessageID = videoMessageID
         self.nextAttemptAt = nextAttemptAt
+    }
+
+    func isDue(at date: Date) -> Bool {
+        customerMissingSince == nil && (nextAttemptAt.map { $0 <= date } ?? true)
     }
 }
 
@@ -676,7 +686,8 @@ extension AutoReplyPersistentState {
         jobs[index].supplementCapturePending = false
         if !retainCaptureRequests {
             pendingCaptureRequests.removeAll { request in
-                guard request.kind == .supplement, request.uid == source.uid else { return false }
+                guard request.kind == .supplement, request.uid == source.uid,
+                      request.stagedCapture == nil else { return false }
                 if request.sourceJobID == source.id { return true }
                 return request.sourceJobID == nil
                     && request.baseCursor == source.capture.batch?.endCursor

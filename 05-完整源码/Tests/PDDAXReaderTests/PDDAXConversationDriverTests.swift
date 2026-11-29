@@ -106,7 +106,8 @@ final class PDDAXConversationDriverTests: XCTestCase {
             allowedUIDs: nil, unreadEvidence: FakePDDUnreadEvidence(rows: []))
         driver.restoreConversationCaptureState(baselinedUIDs: [uid], knownServiceMessageIDsByUID: [:])
         let discovered = try await driver.discover()
-        XCTAssertEqual(discovered, [.init(uid: uid, hasUnreadEvidence: false, hasUncapturedCustomerMessages: true)])
+        XCTAssertEqual(discovered, [.init(uid: uid, hasUnreadEvidence: false, hasUncapturedCustomerMessages: true,
+                                          verifiedMessageIDs: ["middlePanel_list_new"])])
         XCTAssertTrue(backend.pressedIDs.isEmpty)
     }
 

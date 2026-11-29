@@ -5,6 +5,7 @@ struct AutoReplyView: View {
     @StateObject private var progressPanel: AutoReplyProgressPanelController
     @StateObject private var mediaPermissions: PDDMediaPermissionController
     @State private var confirmingLogDeletion = false
+    @State private var confirmingDataReset = false
     @State private var showingHostedKeySetup = false
     @State private var checkedHostedKeyOnLaunch = false
 
@@ -137,13 +138,29 @@ struct AutoReplyView: View {
                         Button { Task { await model.downloadLogs() } } label: {
                             toolbarLabel("下载日志", "Download Logs")
                         }
-                        .disabled(model.isManagingLogs)
+                        .disabled(model.isManagingLogs || model.isResettingData)
                         .accessibilityIdentifier("download-logs")
                         Button(role: .destructive) { confirmingLogDeletion = true } label: {
                             toolbarLabel("删除日志", "Delete Logs")
                         }
-                        .disabled(model.isManagingLogs)
+                        .disabled(model.isManagingLogs || model.isResettingData)
                         .accessibilityIdentifier("delete-logs")
+                        Button(role: .destructive) { confirmingDataReset = true } label: {
+                            toolbarLabel("重置自动化数据", "Reset Automation Data")
+                        }
+                        .disabled(model.isManagingLogs || model.isResettingData)
+                        .accessibilityIdentifier("reset-automation-data")
+                        .alert(BilingualText.lines("重置自动化数据？", "Reset automation data?"), isPresented: $confirmingDataReset) {
+                            Button(BilingualText.lines("永久重置", "Reset Permanently"), role: .destructive) {
+                                model.resetAutomationData()
+                            }
+                            Button(BilingualText.lines("取消", "Cancel"), role: .cancel) {}
+                        } message: {
+                            Text(BilingualText.lines(
+                                "这将停止自动回复，永久清除本机的任务、聊天记录、附件、日志和转接轮换状态。应用将重新打开并等待手动开始。",
+                                "This stops automation and permanently deletes its local jobs, chat history, attachments, logs, and transfer rotation. The app will reopen at Start."
+                            ))
+                        }
                     }
                     if let message = model.logActionMessage {
                         Text(message)

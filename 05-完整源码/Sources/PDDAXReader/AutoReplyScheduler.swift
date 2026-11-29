@@ -5,6 +5,7 @@ struct AutoReplyDiscovery: Equatable, Sendable {
     let uid: String
     let hasUnreadEvidence: Bool
     var hasUncapturedCustomerMessages = false
+    var verifiedMessageIDs: Set<String> = []
 }
 
 enum AutoReplyDeliveryResult: Equatable, Sendable {
@@ -33,6 +34,7 @@ protocol AutoReplyAutomationDriver: AnyObject {
     func reconcileTextDelivery(uid: String, text: String, deliveryID: UUID,
         expectedCustomerMessageIDs: Set<String>, lease: UIOperationLease) async throws -> AutoReplyDeliveryResult
     func acknowledgeDiscoveryCapture(_ capture: AutoReplyCapture) throws
+    func acknowledgeOmittedDiscovery(uid: String, messageIDs: Set<String>) throws
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws
     func visibleConversationsSnapshot() -> [PDDConversationLocator]?
     func send(uid: String, text: String, outgoingImages: [DatasetReplyImage], deliveryID: UUID,
@@ -40,6 +42,9 @@ protocol AutoReplyAutomationDriver: AnyObject {
               lease: UIOperationLease) async throws -> AutoReplyDeliveryResult
     func discover() async throws -> [AutoReplyDiscovery]
     func verifiedTextCaptureUIDs(after cursors: [String: AutoReplyCursor]) -> Set<String>
+    func verifiedCapturePriorities(after cursors: [String: AutoReplyCursor]) -> [String: Date]
+    func captureVerifiedInbox(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture?
+    func captureMedia(_ capture: AutoReplyCapture, messageID: String, lease: UIOperationLease) async throws -> AutoReplyCapture
     func capture(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture
     func preflight(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture?
     func send(
@@ -56,6 +61,8 @@ protocol AutoReplyAutomationDriver: AnyObject {
     func transferToAnyHuman(
         uid: String, lease: UIOperationLease
     ) async throws -> AutoReplyTransferResult
+    func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff?
+    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult
     func discover(lease: UIOperationLease) async throws -> [AutoReplyDiscovery]
@@ -101,6 +108,11 @@ protocol AutoReplyAutomationDriver: AnyObject {
 }
 
 extension AutoReplyAutomationDriver {
+    func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { nil }
+    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult {
+        .failed("驱动未配置捕获超时转接")
+    }
+
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult {
         .failed("驱动无法核对托管失败批次的转接目标")
@@ -111,9 +123,13 @@ extension AutoReplyAutomationDriver {
         .uncertain("驱动未提供发送凭据核对")
     }
     func acknowledgeDiscoveryCapture(_ capture: AutoReplyCapture) throws {}
+    func acknowledgeOmittedDiscovery(uid: String, messageIDs: Set<String>) throws {}
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws {}
     func visibleConversationsSnapshot() -> [PDDConversationLocator]? { nil }
     func verifiedTextCaptureUIDs(after cursors: [String: AutoReplyCursor]) -> Set<String> { [] }
+    func verifiedCapturePriorities(after cursors: [String: AutoReplyCursor]) -> [String: Date] { [:] }
+    func captureVerifiedInbox(uid: String, after cursor: AutoReplyCursor) async throws -> AutoReplyCapture? { nil }
+    func captureMedia(_ capture: AutoReplyCapture, messageID: String, lease: UIOperationLease) async throws -> AutoReplyCapture { capture }
     func send(uid: String, text: String, outgoingImages: [DatasetReplyImage], deliveryID: UUID,
               expectedCustomerCursor: AutoReplyCursor, expectedCustomerMessageIDs: Set<String>,
               lease: UIOperationLease) async throws -> AutoReplyDeliveryResult {
@@ -286,12 +302,11 @@ final class AutoReplyScheduler: ObservableObject {
     private var workTurnsSinceDiscovery = 0
     private var nextWorkLane = 0
     private var lastTurnWasTail = false
-    private var lastTurnWasVerifiedTextCapture = false
+    private var lastTurnWasVerifiedCapture = false
     private var consecutiveSendTurns = 0
     private var lastDiscoveryAt = Date.distantPast
     private var pendingFastDiscoveryAttempts = 0
     private var ordinaryCaptureAuthorizations = Set<String>()
-    private var ordinaryCaptureFailureCounts: [String: Int] = [:]
     private var verifiedSubmissionPrefixes: [String: (cursor: AutoReplyCursor, messageIDs: Set<String>)] = [:]
     private var pumping = false
     private var identityRecoveryBlockedUIDs = Set<String>()
@@ -738,7 +753,11 @@ final class AutoReplyScheduler: ObservableObject {
             return pending.uid == event.uid && pending.expectedMessageIDs.contains(event.messageID)
         }
         guard !matchingIndices.isEmpty else {
-            if event.phase == .readyForGeneration, event.recovered == true,
+            let belongsToStagedCapture = state.pendingCaptureRequests.contains {
+                $0.uid == event.uid && ($0.stagedCapture?.batch?.customerMessageIDs.contains(event.messageID) == true
+                    || $0.verifiedMessageIDs?.contains(event.messageID) == true)
+            }
+            if !belongsToStagedCapture, event.phase == .readyForGeneration, event.recovered == true,
                let attachment = event.attachment {
                 admitRecoveredVideo(uid: event.uid, attachment: attachment)
                 syncJobs()
@@ -854,16 +873,15 @@ final class AutoReplyScheduler: ObservableObject {
                 return
             }
 
-            // A staged text capture can queue generation without another chat read.
-            // Yield after one so a stream of new arrivals leaves turns for delivery and media.
-            if !lastTurnWasVerifiedTextCapture, let request = nextVerifiedTextCaptureRequest() {
-                lastTurnWasVerifiedTextCapture = true
+            if (!lastTurnWasVerifiedCapture || nextReadyJobIndex() == nil),
+               let request = nextVerifiedCaptureRequest() {
+                lastTurnWasVerifiedCapture = true
                 consecutiveSendTurns = 0
                 workTurnsSinceDiscovery += 1
                 try await capture(request: request)
                 return
             }
-            lastTurnWasVerifiedTextCapture = false
+            lastTurnWasVerifiedCapture = false
 
             // Ready answers precede routine tail/reconciliation/capture work.
             // After two send attempts, yield one maintenance turn when available.
@@ -872,6 +890,7 @@ final class AutoReplyScheduler: ObservableObject {
                 return
             }
 
+            let stagedUIDs = Set(state.pendingCaptureRequests.compactMap { $0.stagedCapture?.uid })
             if consecutiveSendTurns >= 2 {
                 if let index = nextPendingTransferTaskIndex() {
                     consecutiveSendTurns = 0
@@ -880,10 +899,10 @@ final class AutoReplyScheduler: ObservableObject {
                     return
                 }
                 if let index = state.pendingCaptureRequests.firstIndex(where: {
-                    $0.kind == .ordinary && ordinaryCaptureAuthorizations.contains($0.uid)
+                    $0.kind == .ordinary && !stagedUIDs.contains($0.uid) && ordinaryCaptureAuthorizations.contains($0.uid)
                         && !hasActiveJob(uid: $0.uid)
                         && !PDDConversationIdentityStore.isSharedVisitorUID($0.uid)
-                        && ($0.nextAttemptAt.map { $0 <= now() } ?? true)
+                        && $0.isDue(at: now())
                 }) {
                     let request = state.pendingCaptureRequests.remove(at: index)
                     ordinaryCaptureAuthorizations.remove(request.uid)
@@ -895,8 +914,8 @@ final class AutoReplyScheduler: ObservableObject {
             }
 
             if !lastTurnWasTail, let index = state.pendingCaptureRequests.firstIndex(where: {
-                $0.kind == .tail && !PDDConversationIdentityStore.isSharedVisitorUID($0.uid)
-                    && ($0.nextAttemptAt.map { $0 <= now() } ?? true)
+                $0.kind == .tail && !stagedUIDs.contains($0.uid) && !PDDConversationIdentityStore.isSharedVisitorUID($0.uid)
+                    && $0.isDue(at: now())
             }) {
                 lastTurnWasTail = true
                 consecutiveSendTurns = 0
@@ -921,7 +940,7 @@ final class AutoReplyScheduler: ObservableObject {
                     try await executeTransferTask(at: transferIndex)
                     return
                 }
-                if lane == 2, let request = nextSupplementCaptureRequest() ?? nextCaptureRequest() {
+                if lane == 2, let request = nextSupplementCaptureRequest(excluding: stagedUIDs) ?? nextCaptureRequest(excluding: stagedUIDs) {
                     nextWorkLane = 0
                     consecutiveSendTurns = 0
                     workTurnsSinceDiscovery += 1
@@ -1311,7 +1330,6 @@ final class AutoReplyScheduler: ObservableObject {
         }
         try reconcileConversationIdentities()
         if pendingFastDiscoveryAttempts > 0 { pendingFastDiscoveryAttempts -= 1 }
-        try await updateCustomerVisibility(driver.visibleConversationsSnapshot())
         var changed = false
         for discovery in discoveries
         where discovery.hasUnreadEvidence || discovery.hasUncapturedCustomerMessages {
@@ -1323,6 +1341,19 @@ final class AutoReplyScheduler: ObservableObject {
                 enqueueCapture(discovery.uid, kind: .ordinary)
                 changed = changed || state.pendingCaptureRequests.count != before
             }
+            if !discovery.verifiedMessageIDs.isEmpty {
+                for index in state.pendingCaptureRequests.indices where
+                    state.pendingCaptureRequests[index].uid == discovery.uid
+                    && state.pendingCaptureRequests[index].stagedCapture == nil
+                    && [.ordinary, .supplement].contains(state.pendingCaptureRequests[index].kind) {
+                    let previous = state.pendingCaptureRequests[index].verifiedMessageIDs ?? []
+                    guard !discovery.verifiedMessageIDs.isSubset(of: previous) else { continue }
+                    state.pendingCaptureRequests[index].verifiedMessageIDs = previous.union(discovery.verifiedMessageIDs)
+                    state.pendingCaptureRequests[index].failureCount = nil
+                    state.pendingCaptureRequests[index].nextAttemptAt = nil
+                    changed = true
+                }
+            }
         }
         // Recover captured-but-unsubmitted messages even after PDD clears its red dot.
         for (uid, pendingIDs) in try CustomerMessageReceipts(root: store.rootDirectory).awaitingSubmission() {
@@ -1333,6 +1364,9 @@ final class AutoReplyScheduler: ObservableObject {
             }
             for pending in state.pendingVideoBatches where pending.uid == uid {
                 known.formUnion(pending.capture.batch?.events.map(\.messageID) ?? [])
+            }
+            for request in state.pendingCaptureRequests where request.uid == uid {
+                known.formUnion(request.stagedCapture?.batch?.customerMessageIDs ?? [])
             }
             let closed = try await CustomerTransferPolicyStore.shared.closedMessageIDs(root: store.rootDirectory, uid: uid)
             let missing = pendingIDs.subtracting(known).subtracting(closed)
@@ -1347,10 +1381,42 @@ final class AutoReplyScheduler: ObservableObject {
                 changed = true
             }
         }
+        try await updateCustomerVisibility(driver.visibleConversationsSnapshot())
         if changed {
             syncJobs()
             try persist()
         }
+        try await transferUncapturedDiscoveryIfEligible()
+    }
+
+    private func transferUncapturedDiscoveryIfEligible() async throws {
+        guard isRunning, deliveryEnabled, !realDeliveryPausedForPersistence,
+              let candidate = driver.discoveryTimeoutHandoff() else { return }
+        let uid = candidate.uid
+        guard !hasActiveJob(uid: uid), !identityRecoveryBlockedUIDs.contains(uid),
+              !state.transferTasks.contains(where: { $0.uid == uid && $0.state == .pending }),
+              !state.pendingVideoBatches.contains(where: { $0.uid == uid }),
+              !state.pendingCaptureRequests.contains(where: { $0.uid == uid && $0.stagedCapture != nil }),
+              driver.verifiedCapturePriorities(after: [uid: answeredCursor(uid)])[uid] == nil
+        else { return }
+
+        appendEvent(uid: uid, kind: "discovery-timeout-transfer-started", detail: "task=\(candidate.taskID); routing=rotation")
+        do {
+            let result = try await performUI(stage: "transfer", uid: uid) { driver, lease in
+                try await driver.transferDiscoveryTimeout(candidate, lease: lease)
+            }
+            switch result {
+            case .transferred(let agentLabel):
+                state.pendingCaptureRequests.removeAll { $0.uid == uid }
+                ordinaryCaptureAuthorizations.remove(uid)
+                appendEvent(uid: uid, kind: "discovery-timeout-transfer-completed", detail: agentLabel)
+            case .failed(let detail):
+                appendEvent(uid: uid, kind: "discovery-timeout-transfer-failed", detail: detail)
+            }
+        } catch {
+            appendEvent(uid: uid, kind: "discovery-timeout-transfer-deferred", detail: error.localizedDescription)
+        }
+        try persist()
     }
 
     private func verifiedSubmissionPrefix(uid: String) -> Set<String> {
@@ -1454,7 +1520,7 @@ final class AutoReplyScheduler: ObservableObject {
     }
 
     private func customerIsVisible(_ uid: String, in visible: [PDDConversationLocator]) -> Bool? {
-        let known = state.conversationLocatorsByUID[uid]
+        let known = driver.conversationLocatorsSnapshot()?[uid] ?? state.conversationLocatorsByUID[uid]
         guard uid.hasPrefix("PDD-") || known != nil else { return nil }
         if visible.contains(where: { locator in
             PDDConversationKey.make(locator: locator) == uid
@@ -1462,55 +1528,48 @@ final class AutoReplyScheduler: ObservableObject {
                 || (known?.normalizedIdentifier != nil && known?.normalizedIdentifier == locator.normalizedIdentifier)
                 || (known != nil && known?.normalizedNickname == locator.normalizedNickname)
         }) { return true }
-        if let known, visible.contains(where: { known.couldBeSameDisplayedCustomer(as: $0) }) {
+        guard let known, !visible.contains(where: { known.couldBeSameDisplayedCustomer(as: $0) }) else {
             return nil
         }
         return false
     }
 
-    private func resetCustomerAbsence(_ uid: String) {
-        let indexes = state.jobs.indices.filter {
-            state.jobs[$0].uid == uid && [.queued, .generating, .ready].contains(state.jobs[$0].state)
-                && state.jobs[$0].customerMissingSince != nil
-        }
-        guard !indexes.isEmpty else { return }
-        for index in indexes { state.jobs[index].customerMissingSince = nil }
-        appendEvent(uid: uid, kind: "reply-customer-visible", detail: "Customer visible again; absence timer reset")
-    }
-
     private func updateCustomerVisibility(_ visible: [PDDConversationLocator]?) async throws {
         let activeStates: Set<AutoReplyJobState> = [.queued, .generating, .ready]
         let uids = Set(state.jobs.filter { activeStates.contains($0.state) }.map(\.uid))
+            .union(state.pendingCaptureRequests.map(\.uid))
         var changed = false
         for uid in uids.sorted() {
-            let indexes = state.jobs.indices.filter { state.jobs[$0].uid == uid && activeStates.contains(state.jobs[$0].state) }
-            guard let visible, let present = customerIsVisible(uid, in: visible) else {
-                if indexes.contains(where: { state.jobs[$0].customerMissingSince != nil }) {
-                    for index in indexes { state.jobs[index].customerMissingSince = nil }
-                    appendEvent(uid: uid, kind: "reply-customer-presence-uncertain",
-                        detail: "Absence timer cleared: unreadable list or ambiguous masked customer name; not proof of absence")
-                    changed = true
+            let jobIndexes = state.jobs.indices.filter {
+                state.jobs[$0].uid == uid && activeStates.contains(state.jobs[$0].state)
+            }
+            let requestIndexes = state.pendingCaptureRequests.indices.filter { state.pendingCaptureRequests[$0].uid == uid }
+            let previous = jobIndexes.compactMap { state.jobs[$0].customerMissingSince }
+                + requestIndexes.compactMap { state.pendingCaptureRequests[$0].customerMissingSince }
+            let present = visible.flatMap { customerIsVisible(uid, in: $0) }
+            let kind = jobIndexes.isEmpty ? "capture" : "reply"
+            let missingSince = present == false ? (previous.min() ?? now()) : nil
+            if let missingSince {
+                if previous.isEmpty {
+                    appendEvent(uid: uid, kind: "\(kind)-customer-absent",
+                        detail: "Customer absent from conversation list; omit after 600s")
                 }
-                continue
-            }
-            if present {
-                if indexes.contains(where: { state.jobs[$0].customerMissingSince != nil }) {
-                    resetCustomerAbsence(uid)
+                if now().timeIntervalSince(missingSince) >= 600 {
+                    try await omitAbsentCustomerWork(uid: uid, at: now())
                     changed = true
+                    continue
                 }
-                continue
+            } else if !previous.isEmpty {
+                let suffix = present == true ? "visible" : "presence-uncertain"
+                appendEvent(uid: uid, kind: "\(kind)-customer-\(suffix)", detail: "Continuous absence timer reset")
             }
-            let since = indexes.compactMap { state.jobs[$0].customerMissingSince }.min() ?? now()
-            if !indexes.contains(where: { state.jobs[$0].customerMissingSince != nil }) {
-                let labels = visible.map(\.normalizedNickname).joined(separator: ",")
-                appendEvent(uid: uid, kind: "reply-customer-absent", detail: "Customer absent from conversation list; omit after 600s; visible_count=\(visible.count) visible_labels=\(labels)")
-            }
-            for index in indexes where state.jobs[index].customerMissingSince == nil {
-                state.jobs[index].customerMissingSince = since
+
+            for index in jobIndexes where state.jobs[index].customerMissingSince != missingSince {
+                state.jobs[index].customerMissingSince = missingSince
                 changed = true
             }
-            if now().timeIntervalSince(since) >= 600 {
-                try await omitAbsentCustomerWork(uid: uid, at: now())
+            for index in requestIndexes where state.pendingCaptureRequests[index].customerMissingSince != missingSince {
+                state.pendingCaptureRequests[index].customerMissingSince = missingSince
                 changed = true
             }
         }
@@ -1528,10 +1587,24 @@ final class AutoReplyScheduler: ObservableObject {
         closed.formUnion(state.pendingVideoBatches.filter { $0.uid == uid }.flatMap {
             $0.capture.batch?.events.map(\.messageID) ?? []
         })
+        let pendingCaptures = state.pendingCaptureRequests.filter { $0.uid == uid }
+        let verifiedIDs = pendingCaptures.reduce(into: Set<String>()) { ids, request in
+            ids.formUnion(request.verifiedMessageIDs ?? [])
+            ids.formUnion(request.stagedCapture?.batch?.events.map(\.messageID) ?? [])
+        }
+        if !pendingCaptures.isEmpty {
+            closed.formUnion(verifiedIDs.subtracting(verifiedSubmissionPrefix(uid: uid)))
+            closed.formUnion(try CustomerMessageReceipts(root: store.rootDirectory).awaitingSubmission()[uid] ?? [])
+        }
         for receipt in state.provisionalReceiptsByUID[uid] ?? [] where closed.contains(receipt.provisionalMessageID) {
             if let actual = receipt.absorbedAXMessageID { closed.insert(actual) }
         }
         try await CustomerTransferPolicyStore.shared.omitMessages(root: store.rootDirectory, uid: uid, messageIDs: closed)
+        if !pendingCaptures.isEmpty {
+            try driver.acknowledgeOmittedDiscovery(uid: uid, messageIDs: verifiedIDs.union(closed))
+            appendEvent(uid: uid, kind: "capture-omitted-customer-absent",
+                detail: "requests=\(pendingCaptures.count) message_ids=\(closed.sorted().joined(separator: ","))")
+        }
         for index in state.jobs.indices where jobIDs.contains(state.jobs[index].id) {
             let id = state.jobs[index].id
             generationAttempts[id] = nil
@@ -1553,7 +1626,6 @@ final class AutoReplyScheduler: ObservableObject {
         }
         state.pendingCaptureRequests.removeAll { $0.uid == uid }
         ordinaryCaptureAuthorizations.remove(uid)
-        ordinaryCaptureFailureCounts[uid] = nil
         state.pendingVideoBatches.removeAll { $0.uid == uid }
         state.deferredVideoTransferEvents.removeAll { $0.uid == uid }
         if latestVideoStatus?.uid == uid { latestVideoStatus = nil }
@@ -1598,7 +1670,7 @@ final class AutoReplyScheduler: ObservableObject {
             state.transferTasks[index].hostedHandoffStartedAt = now()
             try persist(sendCritical: true)
         }
-        appendEvent(uid: task.uid, kind: "transfer-started", detail: "target=after-sales task=\(task.id)")
+        appendEvent(uid: task.uid, kind: "transfer-started", detail: "routing=rotation task=\(task.id)")
         let result: AutoReplyTransferResult
         do {
             result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
@@ -2203,34 +2275,43 @@ final class AutoReplyScheduler: ObservableObject {
         )
     }
 
-    private func nextVerifiedTextCaptureRequest() -> AutoReplyCaptureRequest? {
+    private func nextVerifiedCaptureRequest() -> AutoReplyCaptureRequest? {
+        let pendingMediaUIDs = Set(state.pendingCaptureRequests.compactMap { $0.stagedCapture?.uid })
         let candidates = state.pendingCaptureRequests.indices.filter { index in
             let request = state.pendingCaptureRequests[index]
             let uid = request.uid
-            return request.kind == .ordinary && request.nextAttemptAt == nil
-                && ordinaryCaptureAuthorizations.contains(uid) && ordinaryCaptureFailureCounts[uid] == nil
-                && !hasActiveJob(uid: uid) && !identityRecoveryBlockedUIDs.contains(uid)
-                && !PDDConversationIdentityStore.isSharedVisitorUID(uid)
+            guard request.isDue(at: now()),
+                  !identityRecoveryBlockedUIDs.contains(uid),
+                  !PDDConversationIdentityStore.isSharedVisitorUID(uid) else { return false }
+            if request.stagedCapture != nil { return true }
+            guard !pendingMediaUIDs.contains(uid) else { return false }
+            if request.kind == .supplement { return supplementSourceIndex(for: request) != nil }
+            return request.kind == .ordinary && ordinaryCaptureAuthorizations.contains(uid)
+                && !hasActiveJob(uid: uid)
         }
         guard !candidates.isEmpty else { return nil }
-        let cursors = Dictionary(candidates.map { index in
-            let uid = state.pendingCaptureRequests[index].uid
-            return (uid, answeredCursor(uid))
+        let cursors = Dictionary(candidates.compactMap { index -> (String, AutoReplyCursor)? in
+            let request = state.pendingCaptureRequests[index]
+            guard request.stagedCapture == nil else { return nil }
+            return (request.uid, request.kind == .supplement ? request.baseCursor : answeredCursor(request.uid))
         }, uniquingKeysWith: { first, _ in first })
-        let verified = driver.verifiedTextCaptureUIDs(after: cursors)
-        guard let index = candidates.first(where: { verified.contains(state.pendingCaptureRequests[$0].uid) }) else {
-            return nil
-        }
-        let request = state.pendingCaptureRequests.remove(at: index)
-        ordinaryCaptureAuthorizations.remove(request.uid)
+        let verified = driver.verifiedCapturePriorities(after: cursors)
+        let selected = candidates.compactMap { index -> (index: Int, date: Date)? in
+            let request = state.pendingCaptureRequests[index]
+            return (request.stagedCaptureAt ?? verified[request.uid]).map { (index, $0) }
+        }.min { $0.date == $1.date ? $0.index < $1.index : $0.date < $1.date }
+        guard let selected else { return nil }
+        var request = state.pendingCaptureRequests.remove(at: selected.index)
+        if request.stagedCapture == nil { request.stagedCaptureAt = selected.date }
+        if request.kind == .ordinary { ordinaryCaptureAuthorizations.remove(request.uid) }
         return request
     }
 
-    private func nextCaptureRequest() -> AutoReplyCaptureRequest? {
+    private func nextCaptureRequest(excluding stagedUIDs: Set<String>) -> AutoReplyCaptureRequest? {
         var deferred: [AutoReplyCaptureRequest] = []
         while !state.pendingCaptureRequests.isEmpty {
             let request = state.pendingCaptureRequests.removeFirst()
-            if request.nextAttemptAt.map({ $0 > now() }) == true {
+            if stagedUIDs.contains(request.uid) || !request.isDue(at: now()) {
                 deferred.append(request)
                 continue
             }
@@ -2257,11 +2338,12 @@ final class AutoReplyScheduler: ObservableObject {
         return nil
     }
 
-    private func nextSupplementCaptureRequest() -> AutoReplyCaptureRequest? {
+    private func nextSupplementCaptureRequest(excluding stagedUIDs: Set<String>) -> AutoReplyCaptureRequest? {
         guard let index = state.pendingCaptureRequests.firstIndex(where: {
-            guard $0.kind == .supplement && ($0.tailAttempt ?? 0) == 0 else { return false }
+            guard $0.kind == .supplement && !stagedUIDs.contains($0.uid) && ($0.tailAttempt ?? 0) == 0
+                && $0.failureCount == nil else { return false }
             guard !PDDConversationIdentityStore.isSharedVisitorUID($0.uid) else { return false }
-            guard $0.nextAttemptAt.map({ $0 <= now() }) ?? true else { return false }
+            guard $0.isDue(at: now()) else { return false }
             guard let source = supplementSourceIndex(for: $0) else { return false }
             return isHeadOfLine(source)
         })
@@ -2271,81 +2353,144 @@ final class AutoReplyScheduler: ObservableObject {
 
     private func capture(request: AutoReplyCaptureRequest) async throws {
         let uid = request.uid
-        currentUIOwner = "capture:\(uid)"
-        defer { currentUIOwner = nil }
         let startingCursor = request.kind == .ordinary || request.kind == .tail
-            ? answeredCursor(uid)
-            : request.baseCursor
-        let sourceIndex = request.kind == .supplement
-            ? supplementSourceIndex(for: request)
-            : nil
-        let includeImages = sourceIndex.map { !state.jobs[$0].imageCaptureAttempted } ?? true
-        if includeImages, let sourceIndex {
-            state.jobs[sourceIndex].imageCaptureAttempted = true
-            syncJobs()
-            try persist()
+            ? answeredCursor(uid) : request.baseCursor
+
+        if let staged = request.stagedCapture {
+            try await captureNextMedia(request: request, capture: staged, startingCursor: startingCursor)
+            return
         }
+
+        let sourceIndex = request.kind == .supplement ? supplementSourceIndex(for: request) : nil
+        let includeImages = sourceIndex.map { !state.jobs[$0].imageCaptureAttempted } ?? true
         let rawCapture: AutoReplyCapture
         do {
-            rawCapture = try await performUI(stage: "capture", uid: uid) { driver, lease in
-                try await driver.capture(
-                    uid: uid, after: startingCursor, includeImages: includeImages,
-                    onlyVideoMessageID: request.kind == .videoRecovery
-                        ? request.videoMessageID : nil,
-                    lease: lease
-                )
+            if (request.kind == .ordinary || request.kind == .supplement),
+               let saved = try await driver.captureVerifiedInbox(uid: uid, after: startingCursor) {
+                try Task.checkCancellation()
+                try recordCapture(saved, verifiedAt: request.stagedCaptureAt)
+                let media = saved.batch?.events.filter { $0.kind == .image || $0.kind == .video }.map(\.messageID) ?? []
+                if !media.isEmpty {
+                    var pending = request
+                    pending.stagedCapture = saved
+                    pending.stagedCaptureAt = request.stagedCaptureAt ?? now()
+                    pending.remainingMediaMessageIDs = media
+                    pending.failureCount = nil
+                    pending.nextAttemptAt = nil
+                    state.pendingCaptureRequests.append(pending)
+                    latestCapture = saved
+                    syncJobs()
+                    try persist()
+                    acknowledgeCapture(saved)
+                    return
+                }
+                rawCapture = saved
+            } else {
+                if includeImages, let sourceIndex {
+                    state.jobs[sourceIndex].imageCaptureAttempted = true
+                    syncJobs()
+                    try persist()
+                }
+                rawCapture = try await performUI(stage: "capture", uid: uid) { driver, lease in
+                    try await driver.capture(uid: uid, after: startingCursor, includeImages: includeImages,
+                        onlyVideoMessageID: request.kind == .videoRecovery ? request.videoMessageID : nil, lease: lease)
+                }
+                try recordCapture(rawCapture)
             }
         } catch {
-            if request.kind == .supplement {
-                let attempt = request.tailAttempt ?? 0
-                if attempt < 2 {
-                    state.pendingCaptureRequests.append(AutoReplyCaptureRequest(
-                        uid: request.uid,
-                        kind: .supplement,
-                        baseCursor: request.baseCursor,
-                        tailAttempt: attempt + 1,
-                        sourceJobID: request.sourceJobID
-                    ))
-                } else {
-                    var retry = request
-                    retry.nextAttemptAt = now().addingTimeInterval(15)
-                    state.pendingCaptureRequests.append(retry)
-                    appendEvent(uid: uid, kind: "capture-retry-deferred",
-                        detail: "supplement retry_in=15s; other conversations continue")
-                }
-            } else {
-                let failureCount = ordinaryCaptureFailureCounts[uid, default: 0] + 1
-                ordinaryCaptureFailureCounts[uid] = failureCount
-                if failureCount == 1 {
-                    ordinaryCaptureAuthorizations.insert(uid)
-                    state.pendingCaptureRequests.append(request)
-                    appendEvent(
-                        uid: uid, kind: "capture-requeued",
-                        detail: "首次定位或采集失败；已移到队尾"
-                    )
-                } else {
-                    if request.kind == .ordinary { ordinaryCaptureAuthorizations.insert(uid) }
-                    var retry = request
-                    retry.nextAttemptAt = now().addingTimeInterval(15)
-                    state.pendingCaptureRequests.append(retry)
-                    appendEvent(
-                        uid: uid, kind: "capture-retry-deferred",
-                        detail: "连续采集失败；请求已保留，15 秒后重试，其他会话继续"
-                    )
-                }
+            if !state.pendingCaptureRequests.contains(where: { $0.id == request.id }) {
+                deferFailedCapture(request, error: error)
             }
             throw error
         }
-        if request.kind == .ordinary {
-            ordinaryCaptureFailureCounts[uid] = nil
-        }
-        try CustomerMessageReceipts(root: store.rootDirectory).capture(rawCapture, at: now())
-        do { try driver.acknowledgeDiscoveryCapture(rawCapture) }
+
+        try await finishCapture(rawCapture, request: request, startingCursor: startingCursor)
+        acknowledgeCapture(rawCapture)
+    }
+
+    private func recordCapture(_ capture: AutoReplyCapture, verifiedAt: Date? = nil) throws {
+        try CustomerMessageReceipts(root: store.rootDirectory).capture(capture, at: now())
+        let ids = (capture.batch?.customerMessageIDs ?? []).sorted().joined(separator: ",")
+        let delay = verifiedAt.map { "; verified_wait_ms=\(max(0, Int(now().timeIntervalSince($0) * 1_000)))" } ?? ""
+        appendEvent(uid: capture.uid, kind: "customer-messages-captured", detail: "message_ids=\(ids)\(delay)")
+    }
+
+    private func acknowledgeCapture(_ capture: AutoReplyCapture) {
+        do { try driver.acknowledgeDiscoveryCapture(capture) }
         catch {
-            appendEvent(uid: uid, kind: "discovery-capture-ack-deferred", detail: error.localizedDescription)
+            appendEvent(uid: capture.uid, kind: "discovery-capture-ack-deferred", detail: error.localizedDescription)
         }
-        appendEvent(uid: uid, kind: "customer-messages-captured",
-            detail: "message_ids=\((rawCapture.batch?.customerMessageIDs ?? []).sorted().joined(separator: ","))")
+    }
+
+    @discardableResult
+    private func deferFailedCapture(_ request: AutoReplyCaptureRequest, error: Error) -> Bool {
+        var retry = request
+        if error is CancellationError || !isRunning {
+            state.pendingCaptureRequests.append(retry)
+        } else {
+            let failures = (request.failureCount ?? 0) + 1
+            retry.failureCount = failures
+            let backoff: [TimeInterval] = [15, 60, 180]
+            let backoffIndex = failures - (request.stagedCapture == nil ? 2 : 1)
+            if backoffIndex < 0 {
+                retry.nextAttemptAt = nil
+                state.pendingCaptureRequests.append(retry)
+                appendEvent(uid: request.uid, kind: "capture-requeued", detail: "request=\(request.id) kind=\(request.kind)")
+            } else if backoff.indices.contains(backoffIndex) {
+                let delay = backoff[backoffIndex]
+                retry.nextAttemptAt = now().addingTimeInterval(delay)
+                state.pendingCaptureRequests.append(retry)
+                appendEvent(uid: request.uid, kind: "capture-retry-deferred",
+                    detail: "request=\(request.id) kind=\(request.kind) retry_in=\(Int(delay))s")
+            } else {
+                appendEvent(uid: request.uid, kind: "capture-retry-parked", detail: "request=\(request.id) kind=\(request.kind)")
+                if request.stagedCapture != nil { return false }
+                // Keep the parked request so an unchanged discovery cannot create a new retry loop.
+                retry.nextAttemptAt = .distantFuture
+                state.pendingCaptureRequests.append(retry)
+            }
+        }
+        if request.kind == .ordinary { ordinaryCaptureAuthorizations.insert(request.uid) }
+        return true
+    }
+
+    private func captureNextMedia(
+        request: AutoReplyCaptureRequest, capture: AutoReplyCapture, startingCursor: AutoReplyCursor
+    ) async throws {
+        // Keep the durable request in state while transfer events or Stop can checkpoint it.
+        state.pendingCaptureRequests.append(request)
+        guard let messageID = request.remainingMediaMessageIDs?.first else {
+            try await finishCapture(capture, request: request, startingCursor: startingCursor)
+            return
+        }
+        var enriched = capture
+        do {
+            enriched = try await performUI(stage: "capture", uid: capture.uid) { driver, lease in
+                try await driver.captureMedia(capture, messageID: messageID, lease: lease)
+            }
+        } catch {
+            guard state.pendingCaptureRequests.contains(where: { $0.id == request.id }) else { throw error }
+            state.pendingCaptureRequests.removeAll { $0.id == request.id }
+            if deferFailedCapture(request, error: error) { throw error }
+            enriched.ocrDiagnostic = [enriched.ocrDiagnostic, "media unavailable \(messageID): \(error.localizedDescription)"]
+                .compactMap { $0 }.joined(separator: "；")
+        }
+        state.pendingCaptureRequests.removeAll { $0.id == request.id }
+        var pending = request
+        pending.stagedCapture = enriched
+        pending.remainingMediaMessageIDs = Array((request.remainingMediaMessageIDs ?? []).dropFirst())
+        pending.failureCount = nil
+        pending.nextAttemptAt = nil
+        state.pendingCaptureRequests.append(pending)
+        try persist()
+        if pending.remainingMediaMessageIDs?.isEmpty == true {
+            try await finishCapture(enriched, request: pending, startingCursor: startingCursor)
+        }
+    }
+
+    private func finishCapture(_ rawCapture: AutoReplyCapture, request: AutoReplyCaptureRequest,
+                               startingCursor: AutoReplyCursor) async throws {
+        let uid = request.uid
         try reconcileVisibleReplies(in: rawCapture, uid: uid)
         let observedCapture = normalizeObservation(rawCapture, uid: uid)
         guard let normalizedCapture = captureByRemovingMessages(observedCapture,
@@ -2357,7 +2502,7 @@ final class AutoReplyScheduler: ObservableObject {
                 }
             }
             latestCapture = observedCapture
-            syncJobs(); try persist()
+            syncJobs(); try persistFinishedCapture(request)
             return
         }
         let capture: AutoReplyCapture
@@ -2385,7 +2530,7 @@ final class AutoReplyScheduler: ObservableObject {
                     state.answeredCursors[uid] = normalizedCapture.customerCursor
                 }
                 syncJobs()
-                try persist()
+                try persistFinishedCapture(request)
                 return
             }
             capture = filtered
@@ -2408,7 +2553,7 @@ final class AutoReplyScheduler: ObservableObject {
             }
             latestCapture = capture
             appendEvent(uid: uid, kind: "parked-batch-already-recorded", detail: "job=\(parked.id); identical text/media retained; no duplicate generation")
-            syncJobs(); try persist()
+            syncJobs(); try persistFinishedCapture(request)
             return
         }
         latestCapture = capture
@@ -2419,7 +2564,7 @@ final class AutoReplyScheduler: ObservableObject {
            let joined = PDDVideoReplyBatch.joining([state.pendingVideoBatches[pendingIndex].capture, capture]) {
             state.pendingVideoBatches[pendingIndex].capture = joined
             appendEvent(uid: uid, kind: "video-text-batch-joined", detail: "message_ids=\(batch.customerMessageIDs.sorted().joined(separator: ","))")
-            syncJobs(); try persist(); return
+            syncJobs(); try persistFinishedCapture(request); return
         }
         if request.kind == .tail, let batch = capture.batch,
            let index = activeJobIndex(uid: uid) {
@@ -2430,7 +2575,7 @@ final class AutoReplyScheduler: ObservableObject {
             appendEvent(uid: uid, kind: "post-send-capture-attached",
                 detail: "message_ids=\(batch.customerMessageIDs.sorted().joined(separator: ","))")
             syncJobs()
-            try persist()
+            try persistFinishedCapture(request)
             return
         }
         if request.kind == .supplement {
@@ -2438,14 +2583,14 @@ final class AutoReplyScheduler: ObservableObject {
             guard let index = sourceIndex else {
                 enqueueCapture(uid, kind: .ordinary)
                 syncJobs()
-                try persist()
+                try persistFinishedCapture(request)
                 return
             }
             if capture.batch != nil {
                 if try reconcileInflightSupplementWithPromotedRevision(capture, from: index) {
                     state.jobs[index].supplementCapturePending = false
                     syncJobs()
-                    try persist()
+                    try persistFinishedCapture(request)
                     return
                 }
                 let currentCount = state.jobs[index].pendingSupplement?.customerCursor.count ?? -1
@@ -2483,31 +2628,33 @@ final class AutoReplyScheduler: ObservableObject {
                 _ = recoverLocalHistoryConflicts()
             }
             syncJobs()
-            try persist()
+            try persistFinishedCapture(request)
             return
         }
-        if request.kind != .videoRecovery && answeredCursor(uid) != startingCursor {
+        if request.kind != .videoRecovery && answeredCursor(uid) != startingCursor
+            && request.stagedCapture == nil {
             enqueueCapture(uid, kind: .ordinary)
             syncJobs()
-            try persist()
+            try persistFinishedCapture(request)
             return
         }
         guard capture.batch != nil else {
             if request.kind == .videoRecovery {
                 requeueVideoRecoveryIfNeeded(request)
                 syncJobs()
-                try persist()
+                try persistFinishedCapture(request)
                 return
             }
             if capture.customerCursor.count > startingCursor.count {
                 state.answeredCursors[uid] = capture.customerCursor
             }
             syncJobs()
-            try persist()
+            try persistFinishedCapture(request)
             return
         }
         if !capture.pendingVideoMessageIDs.isEmpty {
-            if let endCursor = capture.batch?.endCursor {
+            if let endCursor = capture.batch?.endCursor,
+               endCursor.count > answeredCursor(uid).count {
                 state.answeredCursors[uid] = endCursor
             }
             let alreadyPending = state.pendingVideoBatches.contains {
@@ -2526,7 +2673,7 @@ final class AutoReplyScheduler: ObservableObject {
                 requeueVideoRecoveryIfNeeded(request)
             }
             syncJobs()
-            try persist()
+            try persistFinishedCapture(request)
             let deferred = state.deferredVideoTransferEvents.filter {
                 $0.uid == uid && capture.pendingVideoMessageIDs.contains($0.messageID)
             }
@@ -2539,12 +2686,22 @@ final class AutoReplyScheduler: ObservableObject {
         if request.kind == .videoRecovery {
             requeueVideoRecoveryIfNeeded(request)
             syncJobs()
-            try persist()
+            try persistFinishedCapture(request)
             return
         }
         enqueueReply(for: capture)
         syncJobs()
-        try persist()
+        try persistFinishedCapture(request)
+    }
+
+    private func persistFinishedCapture(_ request: AutoReplyCaptureRequest) throws {
+        let checkpoint = state.pendingCaptureRequests.first { $0.id == request.id && $0.stagedCapture != nil }
+        if let checkpoint { state.pendingCaptureRequests.removeAll { $0.id == checkpoint.id } }
+        do { try persist() }
+        catch {
+            if let checkpoint { state.pendingCaptureRequests.append(checkpoint) }
+            throw error
+        }
     }
 
     private func enqueueReply(for capture: AutoReplyCapture) {

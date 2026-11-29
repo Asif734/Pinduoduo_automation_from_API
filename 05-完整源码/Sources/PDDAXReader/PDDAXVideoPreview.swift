@@ -161,7 +161,9 @@ final class PDDAXVideoPreviewOpener: PDDVideoPreviewOpening {
         ).first, let bundleURL = application.bundleURL else { throw PDDCustomerVideoError.clickFailed }
         let appElement = AXUIElementCreateApplication(application.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 0.5)
-        guard let workbench = copyElements(kAXWindowsAttribute as String, from: appElement).first(where: {
+        let windows = copyElements(kAXWindowsAttribute as String, from: appElement)
+        guard !windows.contains(where: { copyString(kAXTitleAttribute as String, from: $0)?.contains("图片预览") == true }),
+              let workbench = windows.first(where: {
             copyString(kAXTitleAttribute as String, from: $0)?.contains("拼多多商家工作台") == true
         }) else { throw PDDCustomerVideoError.clickFailed }
         do {

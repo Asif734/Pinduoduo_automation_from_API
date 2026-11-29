@@ -506,6 +506,67 @@ final class PDDDiscoveryRecoveryTests: XCTestCase {
         XCTAssertNotNil(try PDDVerifiedCaptureInbox(root: root).load(uid: a))
     }
 
+    func testVerifiedInboxPreventsReselectingTheSameDiscoveryTask() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = InvestigationPDD(); backend.unreadB = false; backend.aHydrated = true
+        let clock = InvestigationClock()
+        let (driver, a, _) = try setup(root, backend: backend, clock: clock)
+        _ = try await driver.discover()
+        let stagedAt = try XCTUnwrap(PDDVerifiedCaptureInbox(root: root).load(uid: a)).capturedAt
+        backend.currentA = false
+        clock.date += 20
+        let found = try await driver.discover()
+        XCTAssertEqual(found.filter { $0.uid == a && $0.hasUncapturedCustomerMessages }.count, 1)
+        XCTAssertEqual(backend.pressed, [2])
+        XCTAssertEqual(try PDDVerifiedCaptureInbox(root: root).load(uid: a)?.capturedAt, stagedAt)
+    }
+
+    func testOmissionReleasesVerifiedInboxAndDiscoveryForExactMessages() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = InvestigationPDD()
+        backend.unreadB = false
+        backend.aHydrated = true
+        let (driver, uid, _) = try setup(root, backend: backend, clock: InvestigationClock())
+        _ = try await driver.discover()
+        let inbox = PDDVerifiedCaptureInbox(root: root)
+        let taskStore = PDDPendingDiscoveryStore(root: root)
+        let entry = try XCTUnwrap(inbox.load(uid: uid))
+        let ids = Set(entry.messages.filter { $0.sender == .customer }.map(\.id))
+
+        try driver.acknowledgeOmittedDiscovery(uid: uid, messageIDs: [])
+        XCTAssertNotNil(try inbox.load(uid: uid))
+        XCTAssertEqual(try taskStore.load().map(\.resolvedUID), [uid])
+
+        try driver.acknowledgeOmittedDiscovery(uid: uid, messageIDs: ids)
+        XCTAssertNil(try inbox.load(uid: uid))
+        XCTAssertEqual(try inbox.load(uid: uid, includingAcknowledged: true)?.acknowledged, true)
+        XCTAssertTrue(try taskStore.load().isEmpty)
+    }
+
+    func testVerifiedMessagesSurviveLaterServiceGreetingOnFirstCapture() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = InvestigationPDD()
+        let (driver, uid, _) = try setup(root, backend: backend, clock: InvestigationClock())
+        let inbox = PDDVerifiedCaptureInbox(root: root)
+        let snapshot = investigationTree(activeA: true, ids: ["newA"]).rootSnapshot
+        let at = Date()
+        let old = investigationMessage("oldA")
+        let prior = PDDChatMessage(id: "s0", sender: .service, content: "prior reply", displayTime: nil, kind: .text, capturedAt: at)
+        let video = PDDChatMessage(id: "v1", sender: .customer, content: "[视频]", displayTime: nil, kind: .video, capturedAt: at)
+        let greeting = PDDChatMessage(id: "s1", sender: .service, content: "welcome dear", displayTime: nil, kind: .text, capturedAt: at)
+        let image = PDDChatMessage(id: "i1", sender: .customer, content: "[图片]", displayTime: nil, kind: .image, capturedAt: at)
+        try inbox.stage(uid: uid, locator: .init(nickname: "A***"), messages: [old, prior, video],
+            snapshot: snapshot, unread: true, at: at)
+        try inbox.stage(uid: uid, locator: .init(nickname: "A***"), messages: [video, greeting, image],
+            snapshot: snapshot, unread: true, at: at.addingTimeInterval(10))
+        backend.failReads = true
+        let capture = try await driver.captureVerifiedInbox(uid: uid, after: .empty)
+        XCTAssertEqual(capture?.batch?.events.map(\.messageID), ["v1", "i1"])
+    }
+
     func testPreflightNeverUsesStagedHistoryWhenLiveReadFails() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -658,6 +719,90 @@ final class PDDDiscoveryRecoveryTests: XCTestCase {
         try captured(a, backend: backend, driver: driver, root: root)
         XCTAssertTrue(try PDDPendingDiscoveryStore(root: root).load().isEmpty)
     }
+    func testUnreadableCustomerMessageFallsBackToHandoffRegardlessOfMessageType() async throws {
+        let tailID = "middlePanel_list_1795929596775"
+        let cases: [(preview: String, recoverable: Bool)] = [
+            ("[玫瑰]", true), ("[微笑]", true), ("[微笑][玫瑰]", true), ("👍🏽", true),
+            ("请问可以打印吗？", false), ("[图片]", false), ("[视频]", false)
+        ]
+        for (preview, recoverable) in cases {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let backend = InvestigationPDD()
+            backend.unreadB = false
+            backend.partialA = "oldA"
+            backend.emptyATailID = tailID
+            backend.previewA = preview
+            let clock = InvestigationClock()
+            let (driver, a, _) = try setup(root, backend: backend, clock: clock)
+            let cursor = try AutoReplyTimeline.make(messages: [investigationMessage("oldA")]).cursor
+
+            let discovery = try await driver.discover()
+            XCTAssertEqual(discovery.first?.uid, a)
+            let capture = try await driver.capture(uid: a, after: cursor)
+            if recoverable {
+                XCTAssertEqual(capture.batch?.events.map(\.messageID), [tailID], preview)
+                XCTAssertEqual(capture.batch?.events.map(\.content), [preview])
+                try CustomerMessageReceipts(root: root).capture(capture)
+                try driver.acknowledgeDiscoveryCapture(capture)
+                XCTAssertTrue(try PDDPendingDiscoveryStore(root: root).load().isEmpty)
+                let preflight = try await driver.preflight(uid: a, after: cursor)
+                XCTAssertEqual(preflight.batch, capture.batch)
+                continue
+            }
+
+            XCTAssertNil(capture.batch, preview)
+            try driver.acknowledgeDiscoveryCapture(capture)
+            clock.date += 59
+            _ = try await driver.discover()
+            XCTAssertNil(driver.discoveryTimeoutHandoff(), preview)
+            clock.date += 1
+            _ = try await driver.discover()
+            let handoff = try XCTUnwrap(driver.discoveryTimeoutHandoff(), preview)
+            XCTAssertEqual(handoff.uid, a)
+            XCTAssertNoThrow(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+            backend.currentA = false
+            XCTAssertThrowsError(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+            backend.currentA = true
+            backend.emptyATailID = nil
+            backend.partialA = "newA"
+            XCTAssertThrowsError(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+        }
+    }
+
+    func testSixtySecondHandoffRequiresTheExactStillUncapturedChat() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = InvestigationClock()
+        let backend = InvestigationPDD()
+        backend.unreadB = false
+        backend.hideAContent = true
+        backend.stableRows = true
+        let (driver, _, _) = try setup(root, backend: backend, clock: clock)
+
+        _ = try await driver.discover()
+        clock.date += 59
+        _ = try await driver.discover()
+        XCTAssertNil(driver.discoveryTimeoutHandoff())
+        clock.date += 1
+        _ = try await driver.discover()
+        let handoff = try XCTUnwrap(driver.discoveryTimeoutHandoff())
+        XCTAssertTrue(backend.currentA)
+        XCTAssertNoThrow(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+
+        backend.currentA = false
+        XCTAssertThrowsError(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+        backend.currentA = true
+        backend.hideAContent = false
+        XCTAssertThrowsError(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+        backend.hideAContent = true
+        try driver.beginDiscoveryTimeoutHandoff(handoff)
+        XCTAssertThrowsError(try driver.beginDiscoveryTimeoutHandoff(handoff))
+        try driver.finishDiscoveryTimeoutHandoff(handoff)
+        XCTAssertTrue(try PDDPendingDiscoveryStore(root: root).load().isEmpty)
+        XCTAssertTrue(backend.writes.isEmpty)
+    }
+
     func testPendingDiscoverySurvivesNewDriverAndHasNoNewUnreadDot() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -751,11 +896,14 @@ private final class InvestigationPDD: PDDAXBackend, PDDUnreadEvidenceDetecting {
     var duplicateAComposer = false
     var conflictingAOwner = false
     var multipleActiveRows = false
+    var stableRows = false
     var writes: [String] = []
     var rejectRefresh = false
     var recoverComposerDuringRefresh = false
     var ignoreASelection = false
     var previewB: String?
+    var previewA: String?
+    var emptyATailID: String?
     var partialB = "newB"
     var handledTransferB = false
     var selectionDelayReads = 0
@@ -808,6 +956,43 @@ private final class InvestigationPDD: PDDAXBackend, PDDUnreadEvidenceDetecting {
                 actionNames: [], isSettable: true)
             base = .init(rootSnapshot: base.rootSnapshot, nodes: base.nodes + [extra])
         }
+        if stableRows {
+            let nodes = base.nodes.map { node in
+                guard [2, 4].contains(node.id.rawValue) else { return node }
+                return PDDAXSemanticNode(id: node.id, parentID: node.parentID, role: node.role, value: node.value,
+                    title: node.title, domIdentifier: "conversation-\(node.id.rawValue)", domClasses: node.domClasses,
+                    actionNames: node.actionNames, isSettable: node.isSettable, frame: node.frame)
+            }
+            base = .init(rootSnapshot: base.rootSnapshot, nodes: nodes)
+        }
+        if stableRows || previewA != nil {
+            let transfer = PDDAXSemanticNode(id: AXElementToken(rawValue: 14), parentID: .init(rawValue: 10),
+                role: "AXStaticText", value: "转移会话", title: nil, domIdentifier: nil, domClasses: [],
+                actionNames: [], isSettable: false, frame: .init(x: 700, y: 50, width: 44, height: 20))
+            base = .init(rootSnapshot: base.rootSnapshot, nodes: base.nodes + [transfer])
+        }
+        if let previewA {
+            let preview = PDDAXSemanticNode<AXElementToken>(id: .init(rawValue: 15), parentID: .init(rawValue: 2),
+                role: "AXGroup", value: nil, title: nil, domIdentifier: nil, domClasses: ["chat-message-content"],
+                actionNames: [], isSettable: false)
+            let text = PDDAXSemanticNode<AXElementToken>(id: .init(rawValue: 16), parentID: preview.id,
+                role: "AXStaticText", value: previewA, title: nil, domIdentifier: nil, domClasses: [],
+                actionNames: [], isSettable: false)
+            base = .init(rootSnapshot: base.rootSnapshot, nodes: base.nodes + [preview, text])
+        }
+        if currentA, let emptyATailID {
+            func bubble(id: String, sender: String, text: String?) -> AXNodeSnapshot {
+                .init(role: "AXGroup", attributes: [("AXDOMClassList", "[onemsg]"), ("AXDOMIdentifier", id)], children: [
+                    .init(role: "AXGroup", attributes: [("AXDOMClassList", "[\(sender)]")], children: [
+                        .init(role: "AXGroup", attributes: [("AXDOMClassList", "[msg-content]")], children: [
+                            .init(role: "AXGroup", attributes: [("AXDOMClassList", "[msg-content-box]")]
+                                + (text.map { [("AXValue", $0)] } ?? []))])])])
+            }
+            base = .init(rootSnapshot: .init(role: "AXWindow", children: base.rootSnapshot.children + [
+                bubble(id: "middlePanel_list_serviceA", sender: "cs-item", text: "已回复"),
+                bubble(id: emptyATailID, sender: "buyer-item", text: nil)
+            ]), nodes: base.nodes)
+        }
         if let previewB {
             let preview = PDDAXSemanticNode<AXElementToken>(id: .init(rawValue: 7), parentID: .init(rawValue: 4), role: "AXStaticText", value: previewB, title: nil, domIdentifier: nil, domClasses: [], actionNames: [], isSettable: false)
             base = .init(rootSnapshot: base.rootSnapshot, nodes: base.nodes + [preview])
@@ -840,7 +1025,7 @@ private final class InvestigationPDD: PDDAXBackend, PDDUnreadEvidenceDetecting {
     }
     func unreadRows(in tree: PDDAXSemanticTree) async throws -> [PDDConversationRow<AXElementToken>] {
         var rows: [PDDConversationRow<AXElementToken>] = []
-        if unreadA { rows.append(.init(rowID: .init(rawValue: 2), visibleLabel: "A***")) }
+        if unreadA { rows.append(.init(rowID: .init(rawValue: 2), visibleLabel: "A***", domIdentifier: stableRows ? "conversation-2" : nil)) }
         if unreadB { rows.append(.init(rowID: .init(rawValue: 4), visibleLabel: "B***")) }
         return rows
     }

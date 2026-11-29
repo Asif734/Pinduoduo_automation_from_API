@@ -1,5 +1,10 @@
 import Foundation
 
+struct PDDDiscoveryTimeoutHandoff: Equatable, Sendable {
+    let taskID: UUID
+    let uid: String
+}
+
 /// UI locators are retry hints, never proof of customer identity.
 struct PDDPendingDiscovery: Codable, Equatable, Identifiable {
     let id: UUID
@@ -18,6 +23,14 @@ struct PDDPendingDiscovery: Codable, Equatable, Identifiable {
     var transferOnly: Bool? = nil
     var previewTexts: [String]? = nil
     var identityConflictAt: Date? = nil
+    var timeoutHandoffCheckedAt: Date? = nil
+    var timeoutHandoffAttemptedAt: Date? = nil
+
+    func isOverdueForHandoff(at date: Date) -> Bool {
+        requiresUnreadCapture && transferOnly != true && identityConflictAt == nil
+            && lastSelectionAt != nil && timeoutHandoffAttemptedAt == nil
+            && date.timeIntervalSince(firstSeenAt) >= 60
+    }
 
     init(locator: PDDConversationLocator, occurrence: Int, unread: Bool, at date: Date) {
         id = UUID(); self.locator = locator; self.occurrence = occurrence

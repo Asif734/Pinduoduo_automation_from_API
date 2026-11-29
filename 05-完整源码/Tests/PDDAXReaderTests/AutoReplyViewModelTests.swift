@@ -372,6 +372,48 @@ final class AutoReplyViewModelTests: XCTestCase {
         XCTAssertFalse(try intent.load())
     }
 
+    func testConfirmedResetStopsAndClearsOnlyAutomationDataOnRelaunch() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let identity = PDDRuntimeIdentity.currentAutoReply(homeDirectory: home)
+        let intent = AutoReplyRunIntentStore(rootDirectory: identity.dataRoot)
+        let paths = ["state.json", "logs/automation-steps.jsonl", "用户/chat.json", "videos/clip.mp4",
+                     "archive/old.json", "capture-inbox/pending.json", "transfer-rotation.json"]
+        for path in paths {
+            let url = identity.dataRoot.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("old".utf8).write(to: url)
+        }
+        let shared = identity.sharedSessionLockURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let configuration = shared.appendingPathComponent(".env")
+        try Data("TEST_CONFIG=preserved".utf8).write(to: configuration)
+        let runtime = FakeAutoReplyRuntime()
+        var relaunches = 0
+        let model = AutoReplyViewModel(runtime: runtime, identity: identity,
+            sessionLock: FakeAutoReplyLock(acquireResult: true), permissionCheck: { true },
+            screenRecordingPermissionCheck: { true }, axNotificationListener: FakeAXNotificationListener(),
+            runIntentStore: intent, relaunchForReset: { relaunches += 1 })
+        model.start()
+
+        model.resetAutomationData()
+
+        XCTAssertEqual(runtime.stopCount, 1)
+        XCTAssertFalse(model.isRunning)
+        XCTAssertFalse(model.desiredRunning)
+        XCTAssertEqual(relaunches, 1)
+        let reset = AutoReplyDataReset(root: identity.dataRoot)
+        XCTAssertThrowsError(try reset.applyIfRequested(lock: FakeAutoReplyLock(acquireResult: false)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: identity.dataRoot.path))
+        XCTAssertTrue(try reset.applyIfRequested(lock: FakeAutoReplyLock(acquireResult: true)))
+        XCTAssertFalse(try reset.applyIfRequested(lock: FakeAutoReplyLock(acquireResult: true)))
+        for path in paths {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: identity.dataRoot.appendingPathComponent(path).path))
+        }
+        XCTAssertFalse(try intent.load())
+        XCTAssertEqual(try String(contentsOf: configuration, encoding: .utf8), "TEST_CONFIG=preserved")
+    }
+
     func testNewLaunchClearsPersistedRunningIntentAndRequiresExplicitStart() throws {
         let home = FileManager.default.temporaryDirectory
             .appendingPathComponent("pdd-view-model-resume", isDirectory: true)

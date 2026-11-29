@@ -115,6 +115,7 @@ protocol PDDAXBackend: AnyObject {
     func readSemanticTree() throws -> PDDAXSemanticTree
     func readSemanticTreeForObservation() throws -> PDDAXSemanticTree
     func performPress(_ id: AXElementToken) throws
+    func scrollToVisible(_ id: AXElementToken) throws -> Bool
     func setValue(_ text: String, on id: AXElementToken) throws
     func value(of id: AXElementToken) throws -> String
 }
@@ -123,6 +124,7 @@ extension PDDAXBackend {
     func prepareForeground() async throws {}
     func requestAccessibilityRefresh() throws {}
     func readSemanticTreeForObservation() throws -> PDDAXSemanticTree { try readSemanticTree() }
+    func scrollToVisible(_ id: AXElementToken) throws -> Bool { false }
 }
 
 enum PDDAXBackendError: LocalizedError {
@@ -310,6 +312,11 @@ final class LivePDDAXBackend: PDDAXBackend {
         guard let element = elements[id] else { throw PDDAXBackendError.staleElement }
         let error = AXUIElementPerformAction(element, kAXPressAction as CFString)
         guard error == .success else { throw PDDAXBackendError.actionFailed(error) }
+    }
+
+    func scrollToVisible(_ id: AXElementToken) throws -> Bool {
+        guard let element = elements[id] else { throw PDDAXBackendError.staleElement }
+        return AXUIElementPerformAction(element, "AXScrollToVisible" as CFString) == .success
     }
 
     func setValue(_ text: String, on id: AXElementToken) throws {

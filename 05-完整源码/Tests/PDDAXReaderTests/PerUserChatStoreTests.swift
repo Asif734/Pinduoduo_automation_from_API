@@ -85,6 +85,26 @@ final class PerUserChatStoreTests: XCTestCase {
         XCTAssertEqual(try store.loadAXFirst(uid: uid), [first])
     }
 
+    func testAXFirstMergeKeepsRecordedEmojiCursorWhenTheGraphicIsReadAgain() throws {
+        let root = temporaryRoot("ax-emoji-history")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = PerUserChatStore(rootDirectory: root)
+        let uid = "PDD-NAME-222222222222222222222222"
+        let now = Date(timeIntervalSince1970: 100)
+        let old = PDDChatMessage(id: "middlePanel_list_1", sender: .customer,
+            content: "🌹\nhttps://commimg.pddpic.com/upload/emojione/14.0.2/png/72/1f339.png",
+            displayTime: nil, kind: .link, capturedAt: now)
+        let same = PDDChatMessage(id: old.id, sender: .customer, content: "🌹", displayTime: nil, kind: .text, capturedAt: now)
+        let fresh = PDDChatMessage(id: "middlePanel_list_2", sender: .customer, content: "🌷",
+            displayTime: nil, kind: .text, capturedAt: now)
+        _ = try store.mergeAXFirst(uid: uid, messages: [old])
+        let previousCursor = try AutoReplyTimeline.make(messages: [old]).cursor
+        let result = try store.mergeAXFirst(uid: uid, messages: [same, fresh])
+        XCTAssertEqual(result.history, [old, fresh])
+        XCTAssertEqual(try AutoReplyTimeline.make(messages: result.history).freeze(after: previousCursor)?.customerMessageIDs,
+                       [fresh.id])
+    }
+
     func testOCRAuthoritativeMergeRetainsAXImageEvidenceButDropsAXText() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("pdd-chat-store-hybrid-\(UUID().uuidString)")

@@ -69,6 +69,13 @@ final class LeaseValidatedPDDAXBackend: PDDAXBackend {
         try gate.validate()
     }
 
+    func scrollToVisible(_ id: AXElementToken) throws -> Bool {
+        try gate.validate()
+        let scrolled = try base.scrollToVisible(id)
+        try gate.validate()
+        return scrolled
+    }
+
     func setValue(_ text: String, on id: AXElementToken) throws {
         try gate.validate()
         try base.setValue(text, on: id)

@@ -67,6 +67,44 @@ final class PDDChatParserTests: XCTestCase {
         XCTAssertFalse(result.messages[0].content.contains("shop.example"))
     }
 
+    func testCapturesFlowerEmojiAsTextFromThePDDGraphic() throws {
+        let emojiURL = "https://commimg.pddpic.com/upload/emojione/14.0.2/png/72/1f339.png"
+        let emoji = AXNodeSnapshot(role: "AXImage", attributes: [
+            ("AXDOMClassList", "[emojione]"), ("AXDescription", "🌹"), ("AXURL", emojiURL)
+        ])
+        let unlabelled = AXNodeSnapshot(role: "AXImage", attributes: [("AXURL", emojiURL)])
+        let root = AXNodeSnapshot(role: "AXWindow", children: [
+            message(id: "middlePanel_list_1", senderClass: "[buyer-item]", contentChildren: [emoji]),
+            message(id: "middlePanel_list_2", senderClass: "[buyer-item]",
+                    contentClass: "[msg-content-box,image-msg]", contentChildren: [unlabelled]),
+            message(id: "middlePanel_list_3", senderClass: "[buyer-item]",
+                    contentClass: "[legacy-wrapper]", contentChildren: [emoji])
+        ])
+        let replay = PDDAXCaptureDiagnostic.Snapshot(root).replay
+        let evidence = PDDAXVisibleMessageEvidence.extract(root: replay, capturedAt: capturedAt)
+        XCTAssertTrue(evidence.isStructurallyValid)
+        XCTAssertTrue(evidence.diagnostics.isEmpty)
+        XCTAssertEqual(evidence.messages.map(\.id), [
+            "middlePanel_list_1", "middlePanel_list_2", "middlePanel_list_3"
+        ])
+        XCTAssertEqual(evidence.messages.map(\.kind), [.text, .text, .text])
+        XCTAssertEqual(evidence.messages.map(\.content), ["🌹", "🌹", "🌹"])
+
+        let timeline = try AutoReplyTimeline.make(messages: evidence.messages)
+        let batch = try XCTUnwrap(timeline.freeze(after: .empty))
+        XCTAssertEqual(batch.events.map(\.content), ["🌹", "🌹", "🌹"])
+
+        let outboxRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: outboxRoot) }
+        let capture = AutoReplyCapture(uid: "PDD-NAME-222222222222222222222222", fullHistory: evidence.messages, batch: batch,
+            customerCursor: timeline.cursor, unexpectedServiceMessageIDs: [])
+        let record = try PinduoduoV2RequestBuilder(rootDirectory: outboxRoot).freeze(localJobID: UUID(), capture: capture)
+        let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: record.requestJSON)
+        XCTAssertEqual(Set(request.targetMessageIds), Set(evidence.messages.map(\.id)))
+        XCTAssertEqual(request.messages.map(\.text), ["🌹", "🌹", "🌹"])
+        XCTAssertTrue(request.media.isEmpty)
+    }
+
     func testRepresentsImageWithoutReadingItsBytes() {
         let root = message(
             id: "middlePanel_list_1756348091111",
