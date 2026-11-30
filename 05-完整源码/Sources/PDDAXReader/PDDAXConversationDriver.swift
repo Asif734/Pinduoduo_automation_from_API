@@ -27,6 +27,8 @@ protocol PDDConversationOpening: AnyObject {
         uid: String,
         expectedCustomerMessageIDs: Set<String>
     ) async throws -> PDDAXSemanticTree
+    func openExactForTransferVerification(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                          lease: UIOperationLease) async throws -> PDDAXSemanticTree?
 }
 
 extension PDDConversationOpening {
@@ -39,6 +41,10 @@ extension PDDConversationOpening {
         expectedCustomerMessageIDs: Set<String>
     ) async throws -> PDDAXSemanticTree {
         try await openAndResolve(uid: uid)
+    }
+    func openExactForTransferVerification(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                          lease: UIOperationLease) async throws -> PDDAXSemanticTree? {
+        nil
     }
 }
 
@@ -153,7 +159,8 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                     messages: PDDVerifiedCaptureInbox.merging(old?.messages ?? [], entry.messages),
                     snapshot: entry.snapshot, unread: entry.unread || old?.unread == true,
                     capturedAt: old?.capturedAt ?? entry.capturedAt,
-                    firstUnreadCustomerID: old?.firstUnreadCustomerID ?? entry.firstUnreadCustomerID)
+                    firstUnreadCustomerID: old?.firstUnreadCustomerID ?? entry.firstUnreadCustomerID,
+                    firstVerifiedProductCardID: old?.firstVerifiedProductCardID ?? entry.firstVerifiedProductCardID)
             } catch {
                 discoveryLog("capture-inbox-owner-deferred", uid: entry.uid, detail: error.localizedDescription)
             }
@@ -167,7 +174,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         }
         return Set(entries.compactMap { entry -> String? in
             guard let cursor = cursors[entry.uid], isAllowed(entry.uid),
-                  baselinedUIDs.contains(entry.uid) || cursor != .empty || entry.unread,
+                  baselinedUIDs.contains(entry.uid) || cursor != .empty || entry.unread || entry.firstVerifiedProductCardID != nil,
                   PDDAXIncomingTransfer.unansweredHandoff(in: entry.snapshot.replay) == nil,
                   let batch = try? stagedBatch(entry, after: cursor),
                   !batch.events.isEmpty,
@@ -180,7 +187,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         guard let entries = try? pendingInboxEntries(matchingUIDs: Set(cursors.keys)) else { return [:] }
         return Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
             guard let cursor = cursors[entry.uid], isAllowed(entry.uid),
-                  baselinedUIDs.contains(entry.uid) || cursor != .empty || entry.unread,
+                  baselinedUIDs.contains(entry.uid) || cursor != .empty || entry.unread || entry.firstVerifiedProductCardID != nil,
                   (try? stagedBatch(entry, after: cursor)) != nil
                     || PDDAXIncomingTransfer.unansweredHandoff(in: entry.snapshot.replay) != nil else { return nil }
             return (entry.uid, entry.capturedAt)
@@ -278,8 +285,14 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     }
 
     private func discoveryFromInbox(_ entry: PDDVerifiedCaptureInbox.Entry) -> AutoReplyDiscovery {
-        .init(uid: entry.uid, hasUnreadEvidence: entry.unread, hasUncapturedCustomerMessages: true,
-              verifiedMessageIDs: Set(entry.messages.filter { $0.sender == .customer }.map(\.id)))
+        let verified: ArraySlice<PDDChatMessage>
+        if entry.firstUnreadCustomerID == nil, let cardID = entry.firstVerifiedProductCardID {
+            verified = entry.messages.drop(while: { $0.id != cardID })
+        } else {
+            verified = entry.messages[...]
+        }
+        return .init(uid: entry.uid, hasUnreadEvidence: entry.unread, hasUncapturedCustomerMessages: true,
+                     verifiedMessageIDs: Set(verified.filter { $0.sender == .customer }.map(\.id)))
     }
 
     private func discoverLive(saved: [PDDVerifiedCaptureInbox.Entry]) async throws -> [AutoReplyDiscovery] {
@@ -472,11 +485,13 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             }
             let expected = try task.resolvedUID.map { try identities.canonicalUID($0) }
             if let expected, let owner = verifiedActiveOwner(in: tree, locator: locator), owner != expected {
-                let fresh = isAllowed(owner) && hasNewVisibleCustomer(uid: owner, in: tree)
+                let cardID = isAllowed(owner) ? try await verifiedOpenProductCard(uid: owner, locator: locator, in: tree) : nil
+                let fresh = isAllowed(owner) && (cardID != nil || hasNewVisibleCustomer(uid: owner, in: tree))
                 if fresh {
                     // The old unread trigger belongs to an unverified row. The
                     // new messages are independently proven by the active pane.
-                    try stageVerifiedCapture(uid: owner, locator: locator, tree: tree, unread: false)
+                    try stageVerifiedCapture(uid: owner, locator: locator, tree: tree, unread: false,
+                        firstVerifiedProductCardID: cardID)
                     rememberLocator(locator, uid: owner)
                     discoveryLog("discovery-current-owner-captured", uid: owner, detail: "stale_task=\(task.id)")
                 }
@@ -545,7 +560,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             }
             if matchingTasks.contains(where: { $0.identityConflictAt == nil }) { return [] }
             if !matchingTasks.isEmpty, verifiedActiveOwner(in: tree, locator: locator) == nil { return [] }
-            guard let uid = try resolveForDiscovery(in: tree, locator: locator) else {
+            guard let resolved = try resolveForDiscovery(in: tree, locator: locator) else {
                 let id = PDDPendingDiscoveryStore.retain(locator: locator, occurrence: 0,
                     unread: false, at: now(), in: &tasks)
                 if let index = tasks.firstIndex(where: { $0.id == id }) { tasks[index].attempts = max(tasks[index].attempts, 1) }
@@ -553,8 +568,16 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                 noteSettling(key: id.uuidString, label: locator.nickname)
                 return []
             }
+            let uid = try identities.canonicalUID(resolved)
             guard isAllowed(uid) else { return [] }
             rememberLocator(locator, uid: uid)
+            if let cardID = try await verifiedOpenProductCard(uid: uid, locator: locator, in: tree) {
+                try stageVerifiedCapture(uid: uid, locator: locator, tree: tree, unread: false,
+                    firstVerifiedProductCardID: cardID)
+                discoveryLog("discovery-product-card-without-red-dot", uid: uid, detail: "message_id=\(cardID)")
+                return [.init(uid: uid, hasUnreadEvidence: false, hasUncapturedCustomerMessages: true,
+                              verifiedMessageIDs: [cardID])]
+            }
             let fresh = hasNewVisibleCustomer(uid: uid, in: tree)
             if fresh {
                 try stageVerifiedCapture(uid: uid, locator: locator, tree: tree, unread: false)
@@ -700,7 +723,8 @@ final class PDDAXConversationDriver: PDDConversationOpening {
 
     private func stageVerifiedCapture(uid: String, locator: PDDConversationLocator,
                                       tree: PDDAXSemanticTree, unread: Bool,
-                                      recoveredEmoji: PDDChatMessage? = nil) throws {
+                                      recoveredEmoji: PDDChatMessage? = nil,
+                                      firstVerifiedProductCardID: String? = nil) throws {
         let evidence = PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot, capturedAt: now())
         guard PDDAXCaptureSurface.hasReadableMessages(in: tree)
             || recoveredEmoji != nil
@@ -712,7 +736,8 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         var messages = evidence.messages
         if let recoveredEmoji { messages.append(recoveredEmoji) }
         try captureInbox.stage(uid: uid, locator: locator, messages: messages,
-            snapshot: tree.rootSnapshot, unread: unread, at: now())
+            snapshot: tree.rootSnapshot, unread: unread, at: now(),
+            firstVerifiedProductCardID: firstVerifiedProductCardID)
         if let recoveredEmoji {
             discoveryLog("discovery-emoji-preview-captured", uid: uid, detail: "message_id=\(recoveredEmoji.id)")
         }
@@ -757,7 +782,38 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     private func hasNewVisibleCustomer(uid: String, in tree: PDDAXSemanticTree) -> Bool {
         let known = Set(((try? chatStore.loadAXFirst(uid: uid)) ?? []).map(\.id))
         return baselinedUIDs.contains(uid) && PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot)
-            .messages.contains { $0.sender == .customer && !known.contains($0.id) }
+            .messages.contains { $0.sender == .customer && $0.fromProductCard != true && !known.contains($0.id) }
+    }
+
+    private func verifiedOpenProductCard(
+        uid: String, locator: PDDConversationLocator, in tree: PDDAXSemanticTree
+    ) async throws -> String? {
+        let visible = PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot).messages
+        let afterService = visible.dropFirst((visible.lastIndex { $0.sender == .service } ?? -1) + 1)
+        let cards = afterService.filter { $0.fromProductCard == true }
+        guard !cards.isEmpty, PDDAXCaptureSurface.hasReadableMessages(in: tree), hasSingleActiveChat(tree),
+              PDDAXIncomingTransfer.unansweredHandoff(in: tree.rootSnapshot) == nil else { return nil }
+        let history = try chatStore.loadAXFirst(uid: uid)
+        let historyCustomerIDs = Set(history.filter { $0.sender == .customer }.map(\.id))
+        guard PDDAXRecipientVerification.reason(uid: uid, locator: locator,
+            expectedAXMessageIDs: historyCustomerIDs, tree: tree) != nil else { return nil }
+
+        let receipts = try CustomerMessageReceipts(root: chatStore.rootDirectory).receipts(uid: uid)
+        let closed = try await CustomerTransferPolicyStore.shared.closedMessageIDs(root: chatStore.rootDirectory, uid: uid)
+        let stagedIDs = Set(try captureInbox.load(uid: uid)?.messages.map(\.id) ?? [])
+        let excluded = historyCustomerIDs.union(receipts.keys).union(closed).union(stagedIDs)
+        let serviceIDs = Set((history + visible).filter { $0.sender == .service }.map(\.id))
+            .union(knownServiceIDsByUID[uid] ?? [])
+        let latestService = serviceIDs.compactMap(PDDChatParser.nativeMessageMilliseconds).max() ?? 0
+        let date = now()
+        let baselined = baselinedUIDs.contains(uid)
+        return cards.first { card in
+            guard !excluded.contains(card.id), let milliseconds = PDDChatParser.nativeMessageMilliseconds(card.id),
+                  milliseconds > latestService else { return false }
+            let nativeDate = Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
+            let age = date.timeIntervalSince(nativeDate)
+            return age >= 0 && (baselined || age <= 180)
+        }?.id
     }
 
     private func pendingRow(_ task: PDDPendingDiscovery, in rows: [PDDConversationRow<AXElementToken>]) -> PDDConversationRow<AXElementToken>? {
@@ -891,6 +947,33 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                PDDCustomerIdentity.resolve(from: tree.rootSnapshot) == uid { return tree }
         }
         throw PDDAXConversationDriverError.uidNotFound(uid)
+    }
+
+    func openExactForTransferVerification(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                          lease: UIOperationLease) async throws -> PDDAXSemanticTree? {
+        guard isAllowed(uid), try identities.canonicalUID(uid) == uid, lease.uid == uid else { return nil }
+        try Task.checkCancellation()
+        try lease.validate()
+        let previous = try backend.readSemanticTree()
+        guard !PDDAXControlSelection.isTransferDialogVisible(in: previous.nodes) else { return nil }
+        let storedIdentifier = conversationLocatorsByUID[uid]?.normalizedIdentifier
+        let rows = (try? PDDAXControlSelection.conversationRows(in: previous.nodes)) ?? []
+        let matches = rows.filter { row in
+            guard let identifier = row.domIdentifier else { return false }
+            if let storedIdentifier { return identifier == storedIdentifier }
+            return uid.hasPrefix("PDD-ID-") && PDDConversationKey.make(
+                locator: .init(domIdentifier: identifier, nickname: row.visibleLabel)) == uid
+        }
+        guard matches.count == 1, let row = matches.first else { return nil }
+        try lease.validate()
+        try backend.performPress(row.rowID)
+        let observed = try await waitForRecipient(uid: uid, expected: expectedCustomerMessageIDs, previous: previous)
+        try lease.validate()
+        guard !observed.previousPaneStillVisible, isReadableChatSurface(observed.tree),
+              let proof = recipientVerificationReason(uid: uid, expectedCustomerMessageIDs: expectedCustomerMessageIDs, in: observed.tree),
+              ["ax-conversation-id", "ax-customer-message-id", "ax-customer-id", "ax-incoming-transfer-identity"].contains(proof)
+        else { return nil }
+        return observed.tree
     }
 
     /// Selection is safe to repeat; Send and transfer commits never use this.
@@ -1319,11 +1402,14 @@ final class PDDAXConversationDriver: PDDConversationOpening {
 
     private func stagedBatch(_ entry: PDDVerifiedCaptureInbox.Entry, after cursor: AutoReplyCursor) throws -> FrozenCustomerBatch? {
         let combined = PDDVerifiedCaptureInbox.merging(
-            try chatStore.loadAXFirst(uid: entry.uid), entry.messages, preservingRecordedEmoji: true
+            try chatStore.loadAXFirst(uid: entry.uid), entry.messages, preservingRecordedPayloads: true
         )
         let timeline = try AutoReplyTimeline.make(messages: combined)
         let prefix = Array(combined.prefix((combined.lastIndex { $0.sender == .service }).map { $0 + 1 } ?? 0))
         let serviceCursor = try AutoReplyTimeline.make(messages: prefix).cursor
+        if let start = verifiedProductCardCursor(entry, in: timeline, after: cursor) {
+            return try timeline.freeze(after: start)
+        }
         let start = cursor == .empty
             ? (verifiedUnreadCursor(entry, in: timeline) ?? (baselinedUIDs.contains(entry.uid) ? cursor : serviceCursor))
             : cursor
@@ -1342,6 +1428,17 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     ) -> AutoReplyCursor? {
         guard let id = entry?.firstUnreadCustomerID,
               let index = timeline.events.firstIndex(where: { $0.messageID == id }) else { return nil }
+        return timeline.prefixCursor(at: index)
+    }
+
+    private func verifiedProductCardCursor(
+        _ entry: PDDVerifiedCaptureInbox.Entry?, in timeline: AutoReplyTimeline, after cursor: AutoReplyCursor
+    ) -> AutoReplyCursor? {
+        guard entry?.firstUnreadCustomerID == nil,
+              let id = entry?.firstVerifiedProductCardID,
+              let index = timeline.events.firstIndex(where: { $0.messageID == id })
+        else { return nil }
+        if cursor.count > index, timeline.validatesPrefix(cursor) { return cursor }
         return timeline.prefixCursor(at: index)
     }
 
@@ -1385,7 +1482,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         var evidence = authoritativeEvidence(in: openedTree, capturedAt: capturedAt)
         if let staged {
             let live = evidence.isStructurallyValid ? evidence.messages : []
-            let messages = PDDVerifiedCaptureInbox.merging(staged.messages, live)
+            let messages = PDDVerifiedCaptureInbox.merging(staged.messages, live, preservingRecordedPayloads: true)
             evidence = .init(messageNodeCount: messages.count, messages: messages, diagnostics: [],
                 fingerprint: PDDAXVisibleMessageEvidence.extract(root: staged.snapshot.replay).fingerprint,
                 isStructurallyValid: !messages.isEmpty)
@@ -1540,6 +1637,9 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                 ocrDiagnostic += acknowledged ? "；本次转入已有确认回复，跳过重复"
                     : "；检测到转入本账号的系统转接行，按历史上下文生成一次接续回复"
             }
+        } else if let initialCursor = verifiedProductCardCursor(staged, in: timeline, after: cursor) {
+            baselinedUIDs.insert(uid)
+            batch = try timeline.freeze(after: initialCursor)
         } else if cursor == .empty, let initialCursor = verifiedUnreadCursor(staged, in: timeline) {
             baselinedUIDs.insert(uid)
             batch = try timeline.freeze(after: initialCursor)

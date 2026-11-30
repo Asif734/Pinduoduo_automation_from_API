@@ -362,6 +362,15 @@ enum AutoReplyTransferTaskState: String, Codable, Equatable, Sendable {
     case failed
 }
 
+struct PDDReplyThenTransferAttempt: Codable, Equatable, Sendable {
+    let recipient: String
+    let recipientIndex: Int
+    let priorNotices: [PDDAXIncomingTransfer.TransferNotice: Int]
+    let submittedAt: Date
+    var baselineTailMessageID: String? = nil
+    var priorRejections: Set<String> = []
+}
+
 struct AutoReplyTransferTask: Codable, Equatable, Sendable, Identifiable {
     let id: UUID
     let sourceJobID: UUID
@@ -373,6 +382,11 @@ struct AutoReplyTransferTask: Codable, Equatable, Sendable, Identifiable {
     var nextAttemptAt: Date? = nil
     var hostedFailureCode: String? = nil
     var hostedHandoffStartedAt: Date? = nil
+    var submission: PDDReplyThenTransferAttempt? = nil
+    var verificationChecks: Int? = nil
+    var verificationRequiredAt: Date? = nil
+    var precommitFailures: Int? = nil
+    var rejectedRecipient: String? = nil
 }
 
 struct AutoReplyEvent: Codable, Equatable, Sendable, Identifiable {

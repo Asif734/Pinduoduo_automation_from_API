@@ -24,14 +24,18 @@ enum PDDChatParser {
             }
             return node.children.reversed().lazy.compactMap { lastBubble(in: $0) }.first
         }
-        let prefix = "middlePanel_list_"
         guard let bubble = lastBubble(in: root),
               containsClass("buyer-item", in: bubble), !containsClass("cs-item", in: bubble),
-              let id = bubble.attribute(named: "AXDOMIdentifier"), id.hasPrefix(prefix),
+              let id = bubble.attribute(named: "AXDOMIdentifier"), nativeMessageMilliseconds(id) != nil,
               case .failure = parseMessage(bubble, capturedAt: .distantPast) else { return nil }
-        let suffix = id.dropFirst(prefix.count)
-        guard suffix.count == 13, suffix.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         return id
+    }
+
+    static func nativeMessageMilliseconds(_ id: String) -> UInt64? {
+        guard let value = PDDAXSnapshotOrder.messageOrdinal(from: id),
+              (1_000_000_000_000...9_999_999_999_999).contains(value),
+              id == "middlePanel_list_\(value)" else { return nil }
+        return value
     }
 
     static func isEmojiPreview(_ value: String) -> Bool {
@@ -94,6 +98,7 @@ enum PDDChatParser {
             return .failure(hasCustomer ? "同时存在客户和客服标记" : "没有发送方标记")
         }
         let sender: ChatSender = hasCustomer ? .customer : .service
+        let card = hasCustomer ? firstNode(inClass: "good-card", node: node) : nil
 
         var contentRoots: [AXNodeSnapshot] = []
         collectContentRoots(in: node, into: &contentRoots)
@@ -118,7 +123,11 @@ enum PDDChatParser {
 
         let kind: ChatContentKind
         let content: String
-        if isVideo {
+        if let card {
+            guard let body = productCardBody(card) else { return .failure("商品卡片正文为空") }
+            kind = .link
+            content = body
+        } else if isVideo {
             kind = .video
             content = "[视频]"
         } else if isImage {
@@ -154,8 +163,36 @@ enum PDDChatParser {
             content: content,
             displayTime: displayTime,
             kind: kind,
-            capturedAt: capturedAt
+            capturedAt: capturedAt,
+            fromProductCard: card == nil ? nil : true
         ))
+    }
+
+    private static func productCardBody(_ card: AXNodeSnapshot) -> String? {
+        let identifier = firstNode(inClass: "good-id", node: card)
+            .flatMap { visibleValues(in: $0).joined(separator: " ").split { !$0.isASCII || !$0.isNumber }.first }
+            .map(String.init)
+        let name = firstVisibleValue(inClass: "good-name", node: card)
+        let intro = firstNode(inClass: "good-intro", node: card).map {
+            visibleValues(in: $0).joined(separator: " ")
+        }.flatMap { $0.isEmpty ? nil : $0 }
+        let detail = firstNode(inClass: "good-detail", node: card)
+        let link = ["AXURL", "AXValue"].lazy.compactMap { detail?.attribute(named: $0) }.map(normalize)
+            .first { value in
+                guard let url = URL(string: value), url.host != nil else { return false }
+                guard let scheme = url.scheme?.lowercased() else { return false }
+                return scheme == "https" || scheme == "http"
+            }
+        let summary = name == nil && intro == nil ? detail?.attribute(named: "AXDescription").map(normalize) : nil
+        let parts = [
+            identifier.map { "商品ID：\($0)" },
+            name.map { "商品名称：\($0)" },
+            intro.map { "价格：\($0)" },
+            summary,
+            link.map { "链接：\($0)" }
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return nil }
+        return (["[商品卡片]"] + parts).joined(separator: "\n")
     }
 
     private static func containsVideo(in node: AXNodeSnapshot) -> Bool {
@@ -261,6 +298,12 @@ enum PDDChatParser {
         return PDDMessageBodyText.sameAXTextFragments(body, observed.content)
     }
 
+    static func shouldPreserveRecordedProductCard(_ previous: PDDChatMessage, of observed: PDDChatMessage) -> Bool {
+        previous.sender == .customer && observed.sender == .customer
+            && previous.kind.supportsAXTextFragmentReordering && observed.kind.supportsAXTextFragmentReordering
+            && (previous.fromProductCard == true || observed.fromProductCard == true)
+    }
+
     private static func imageCaption(in node: AXNodeSnapshot) -> String? {
         var roots: [AXNodeSnapshot] = []
         collectContentRoots(in: node, into: &roots)
@@ -349,16 +392,20 @@ enum PDDChatParser {
     }
 
     private static func firstVisibleValue(inClass className: String, node: AXNodeSnapshot) -> String? {
-        if node.domClasses.contains(className) {
-            var values: [String] = []
-            var ignoredLink = false
-            collectVisibleContent(in: node, values: &values, hasLink: &ignoredLink)
-            return orderedUnique(values.map(normalize).filter { !$0.isEmpty }).first
-        }
-        for child in node.children {
-            if let result = firstVisibleValue(inClass: className, node: child) { return result }
-        }
-        return nil
+        if node.domClasses.contains(className) { return visibleValues(in: node).first }
+        return node.children.lazy.compactMap { firstVisibleValue(inClass: className, node: $0) }.first
+    }
+
+    private static func firstNode(inClass className: String, node: AXNodeSnapshot) -> AXNodeSnapshot? {
+        if node.domClasses.contains(className) { return node }
+        return node.children.lazy.compactMap { firstNode(inClass: className, node: $0) }.first
+    }
+
+    private static func visibleValues(in node: AXNodeSnapshot) -> [String] {
+        var values: [String] = []
+        var ignoredLink = false
+        collectVisibleContent(in: node, values: &values, hasLink: &ignoredLink)
+        return orderedUnique(values.map(normalize).filter { !$0.isEmpty })
     }
 
     private static func fallbackID(

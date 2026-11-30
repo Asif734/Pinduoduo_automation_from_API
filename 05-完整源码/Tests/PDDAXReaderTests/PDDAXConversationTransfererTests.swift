@@ -3,6 +3,192 @@ import XCTest
 
 @MainActor
 final class PDDAXConversationTransfererTests: XCTestCase {
+    private let handoffUID = "PDD-customer"
+    private let handoffTarget = "middlePanel_list_1"
+    private let handoffReply = "middlePanel_list_2"
+
+    func testRotationSkipsTheSignedInAccountAndMainAccount() async throws {
+        let original = transferDialogTree()
+        let dialog = PDDAXSemanticTree(rootSnapshot: .init(role: "AXWindow", children: [
+            .init(role: "AXWebArea", attributes: [("AXTitle", "客服甲")])
+        ]), nodes: original.nodes)
+        let backend = TransferBackendStub(tree: dialog)
+        let clicker = TransferClickerSpy { _ in backend.tree = self.transferredTree(recipient: "客服乙") }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: dialog),
+            clicker: clicker, menuSubmitter: clicker, sleep: { _ in })
+
+        let result = try await transferer.transferToAnyHuman(uid: "customer", lease: UIOperationLeaseRegistry().acquire(uid: "customer"))
+
+        XCTAssertEqual(result, .transferred(agentLabel: "客服乙"))
+        XCTAssertEqual(clicker.noReasonAnchors.map(\.minY), [220])
+    }
+
+    func testReplyHandoffCheckpointsBeforeAReasonThatSubmitsDirectly() async throws {
+        let opening = handoffTree()
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        var attempt: PDDReplyThenTransferAttempt?
+        clicker.onClick = { point in
+            XCTAssertNil(attempt, "Opening the dialog and selecting a row must precede submission intent")
+            if point.y == 112 { backend.tree = self.handoffTree(dialog: true) }
+        }
+        backend.onPress = { id in
+            XCTAssertEqual(id.rawValue, 101)
+            XCTAssertEqual(attempt?.recipient, "客服乙")
+            XCTAssertEqual(attempt?.baselineTailMessageID, self.handoffReply)
+            backend.tree = self.handoffTree(notices: [self.handoffNotice(id: "transfer-new")])
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+
+        let result = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+            lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) {
+            XCTAssertNil(attempt)
+            attempt = $0
+        }
+
+        guard case .confirmed(let recipient) = result else { return XCTFail("Expected a new matching transfer notice") }
+        XCTAssertEqual(recipient, "客服乙")
+        XCTAssertEqual(clicker.clickedPoints.map(\.y), [112, 232])
+        XCTAssertEqual(backend.pressedIDs.map(\.rawValue), [101])
+    }
+
+    func testReplyHandoffUsesTheOpenDialogWhenChatHistoryIsHidden() async throws {
+        let opening = handoffTree()
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 { backend.tree = self.handoffTree(dialog: true) }
+            if point.y == 232 { backend.tree = self.handoffTree(dialog: true, historyVisible: false) }
+        }
+        var checkpoint: PDDReplyThenTransferAttempt?
+        backend.onPress = { id in
+            XCTAssertEqual(checkpoint?.baselineTailMessageID, self.handoffReply)
+            switch id.rawValue {
+            case 101: backend.tree = self.handoffTree(dialog: true, send: true, historyVisible: false)
+            case 102: backend.tree = self.handoffTree(notices: [self.handoffNotice(id: "transfer-new")])
+            default: XCTFail("Unexpected AX press")
+            }
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+
+        let result = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+            lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) {
+            XCTAssertNil(checkpoint)
+            checkpoint = $0
+        }
+
+        XCTAssertEqual(result, .confirmed(agentLabel: "客服乙"))
+        XCTAssertEqual(backend.pressedIDs.map(\.rawValue), [101, 102])
+    }
+
+    func testReplyHandoffStopsAtFreshExplicitRejectionForTheSelectedRecipient() async throws {
+        let opening = handoffTree()
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 { backend.tree = self.handoffTree(dialog: true) }
+        }
+        backend.onPress = { id in
+            if id.rawValue == 101 {
+                let warning = AXNodeSnapshot(role: "AXAlert", attributes: [("AXValue", "转移给客服乙失败")])
+                backend.tree = self.handoffTree(dialog: true, send: true, elsewhere: [warning])
+            }
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+        var checkpoints = 0
+
+        let result = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+            lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) { _ in checkpoints += 1 }
+
+        guard case .explicitRejection = result else { return XCTFail("Expected explicit platform rejection") }
+        XCTAssertEqual(checkpoints, 1)
+        XCTAssertEqual(backend.pressedIDs.map(\.rawValue), [101, 103], "The reason and cleanup may be pressed")
+    }
+
+    func testReplyHandoffStopsIfTheDialogIsReplacedBeforeSubmission() async throws {
+        let opening = handoffTree()
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 { backend.tree = self.handoffTree(dialog: true) }
+            if point.y == 232 { backend.retainedElementWasReplaced = true }
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+
+        do {
+            _ = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+                expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+                lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) { _ in
+                XCTFail("A replaced dialog must never record submission intent")
+            }
+            XCTFail("Expected a proven precommit failure")
+        } catch { XCTAssertTrue(error is PDDTransferPrecommitError) }
+        XCTAssertTrue(backend.pressedIDs.isEmpty)
+    }
+
+    func testReplyHandoffClosedDialogWithAStaleOrOutsideNoticeRemainsAmbiguous() async throws {
+        let stale = handoffNotice(id: "transfer-old")
+        let outside = handoffNotice(id: "unrelated-notice")
+        let opening = handoffTree(notices: [stale])
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 { backend.tree = self.handoffTree(dialog: true, notices: [stale]) }
+        }
+        backend.onPress = { _ in
+            backend.tree = self.handoffTree(notices: [stale], elsewhere: [outside])
+        }
+        let opener = TransferOpenerStub(tree: opening)
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: opener, clicker: clicker, sleep: { _ in })
+        let lease = UIOperationLeaseRegistry().acquire(uid: handoffUID)
+        var checkpoint: PDDReplyThenTransferAttempt?
+
+        let initial = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [], lease: lease) { checkpoint = $0 }
+        guard case .ambiguous = initial else { return XCTFail("Dialog closure and old notices cannot confirm transfer") }
+
+        let attempt = try XCTUnwrap(checkpoint)
+        backend.tree = handoffTree(target: "middlePanel_list_999", notices: [handoffNotice(id: "wrong-chat")])
+        let wrongChat = try await transferer.verifyReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], attempt: attempt, lease: lease)
+        guard case .ambiguous = wrongChat else { return XCTFail("Another customer's notice cannot confirm transfer") }
+
+        backend.tree = handoffTree(notices: [stale, handoffNotice(id: "transfer-new")])
+        let recheck = try await transferer.verifyReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], attempt: attempt, lease: lease)
+        guard case .confirmed(let recipient) = recheck else { return XCTFail("Expected a confirmed delayed notice") }
+        XCTAssertEqual(recipient, "客服乙")
+        XCTAssertEqual(opener.openedUIDs, [handoffUID])
+        XCTAssertEqual(backend.pressedIDs.map(\.rawValue), [101])
+    }
+
+    func testReplyHandoffStopsBeforeSelectingRecipientIfChatChangesOnOpen() async throws {
+        let opening = handoffTree()
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { _ in backend.tree = self.handoffTree(target: "middlePanel_list_999", dialog: true) }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+
+        do {
+            _ = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+                expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+                lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) { _ in
+                XCTFail("Different chats must never record submission intent")
+            }
+            XCTFail("Expected a proven precommit failure")
+        } catch { XCTAssertTrue(error is PDDTransferPrecommitError) }
+        XCTAssertEqual(clicker.clickedPoints.map(\.y), [112])
+        XCTAssertTrue(backend.pressedIDs.isEmpty)
+    }
+
     func testHostedFailureRequiresLiveTargetAndStopsAfterAServiceReply() async throws {
         func message(_ id: String, _ sender: String) -> AXNodeSnapshot {
             .init(role: "AXGroup", attributes: [("AXDOMClassList", "[onemsg]"), ("AXDOMIdentifier", id)], children: [
@@ -202,6 +388,40 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         ]), nodes: chatTree().nodes)
     }
 
+    private func handoffTree(target: String? = nil, dialog: Bool = false, send: Bool = false, historyVisible: Bool = true,
+                             notices: [AXNodeSnapshot] = [], elsewhere: [AXNodeSnapshot] = []) -> PDDAXSemanticTree {
+        func message(_ id: String, sender: String) -> AXNodeSnapshot {
+            .init(role: "AXGroup", attributes: [("AXDOMClassList", "[onemsg]"), ("AXDOMIdentifier", id)], children: [
+                .init(role: "AXGroup", attributes: [("AXDOMClassList", "[\(sender)]")], children: [
+                    .init(role: "AXStaticText", attributes: [("AXDOMClassList", "[msg-content-box]"), ("AXValue", "message")])])])
+        }
+        let history = AXNodeSnapshot(role: "AXList", attributes: [("AXDOMClassList", "[msg-list]")], children: [
+            message(target ?? handoffTarget, sender: "buyer-item"), message(handoffReply, sender: "cs-item")
+        ] + notices)
+        let conversation: [AXNodeSnapshot] = [
+            .init(role: "AXGroup", attributes: [("AXDOMClassList", "[chat-item-box, active]"),
+                ("AXDOMIdentifier", "chat-\(target ?? handoffTarget)")]),
+            .init(role: "AXGroup", attributes: [("AXDOMClassList", "[middle-panel]")], children: [history])
+        ]
+        let root = AXNodeSnapshot(role: "AXWebArea", attributes: [("AXTitle", "客服甲")],
+            children: (historyVisible ? conversation : []) + elsewhere)
+        guard dialog else { return .init(rootSnapshot: root, nodes: chatTree().nodes) }
+        let menu = PDDAXSemanticNode(id: AXElementToken(rawValue: send ? 102 : 101), parentID: .init(rawValue: 1),
+            role: "AXButton", value: send ? "发送" : "无原因直接转移", title: nil, domIdentifier: nil, domClasses: [],
+            actionNames: ["AXPress"], isSettable: false,
+            frame: send ? .init(x: 610, y: 500, width: 35, height: 20) : .init(x: 430, y: 500, width: 140, height: 20))
+        let close = PDDAXSemanticNode(id: AXElementToken(rawValue: 103), parentID: .init(rawValue: 1),
+            role: "AXButton", value: "关闭", title: nil, domIdentifier: nil, domClasses: [],
+            actionNames: ["AXPress"], isSettable: false)
+        return .init(rootSnapshot: root, nodes: transferDialogTree().nodes + [menu, close])
+    }
+
+    private func handoffNotice(id: String) -> AXNodeSnapshot {
+        .init(role: "AXStaticText", attributes: [
+            ("AXValue", "客服甲 将该会话转移给 客服乙，请及时处理"), ("AXDOMIdentifier", id)
+        ])
+    }
+
     func testReportsFailureAfterEveryEligibleAccountWasTried() async throws {
         let dialog = transferDialogTree()
         let backend = TransferBackendStub(tree: dialog)
@@ -301,14 +521,19 @@ final class PDDAXConversationTransfererTests: XCTestCase {
 
 @MainActor
 private final class TransferBackendStub: PDDAXBackend {
+    var retainedElementWasReplaced = false
     var foregroundPreparations = 0
     var onPrepare: (() -> Void)?
     var pressedIDs: [AXElementToken] = []
+    var onPress: ((AXElementToken) -> Void)?
     var tree: PDDAXSemanticTree
     init(tree: PDDAXSemanticTree) { self.tree = tree }
     func prepareForeground() async throws { foregroundPreparations += 1; onPrepare?() }
     func readSemanticTree() throws -> PDDAXSemanticTree { tree }
-    func performPress(_ id: AXElementToken) throws { pressedIDs.append(id) }
+    func bindElement(_ id: AXElementToken) throws -> @MainActor (AXElementToken) -> Bool {
+        { $0 == id && !self.retainedElementWasReplaced }
+    }
+    func performPress(_ id: AXElementToken) throws { pressedIDs.append(id); onPress?(id) }
     func setValue(_ text: String, on id: AXElementToken) throws {}
     func value(of id: AXElementToken) throws -> String { "" }
 }

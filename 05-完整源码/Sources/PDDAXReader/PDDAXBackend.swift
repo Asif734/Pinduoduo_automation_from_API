@@ -88,14 +88,44 @@ protocol PDDAXForcedAccessibilityRestarting: AnyObject {
 final class LivePDDAXForcedAccessibilityRestarter: PDDAXForcedAccessibilityRestarting {
     static let argument = "--force-renderer-accessibility"
 
+    static func launchArguments(networkLogURL: URL = PDDVideoNetworkCapture.sessionLogURL) throws -> [String] {
+        let files = FileManager.default
+        let directory = networkLogURL.deletingLastPathComponent()
+        try files.createDirectory(at: directory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        guard try files.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory else {
+            throw PDDVideoNetworkCapture.Failure.unavailable
+        }
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+        if let attributes = try? files.attributesOfItem(atPath: networkLogURL.path) {
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                throw PDDVideoNetworkCapture.Failure.unavailable
+            }
+            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: networkLogURL.path)
+        } else {
+            guard files.createFile(atPath: networkLogURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                throw PDDVideoNetworkCapture.Failure.unavailable
+            }
+        }
+
+        return [argument, "--log-net-log=\(networkLogURL.path)", "--net-log-capture-mode=Default"]
+    }
+
     func restart(_ application: NSRunningApplication) -> Bool {
         guard let bundleURL = application.bundleURL, application.terminate() else { return false }
         Task { @MainActor in
             for _ in 0..<30 where !application.isTerminated {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
+            guard application.isTerminated else { return }
             let configuration = NSWorkspace.OpenConfiguration()
-            configuration.arguments = [Self.argument]
+            do {
+                configuration.arguments = try Self.launchArguments()
+            } catch {
+                NSLog("Pinduoduo video NetLog setup failed: %@", error.localizedDescription)
+                configuration.arguments = [Self.argument]
+            }
             configuration.activates = false
             configuration.addsToRecentItems = false
             NSWorkspace.shared.openApplication(
@@ -114,6 +144,7 @@ protocol PDDAXBackend: AnyObject {
     func prepareForeground() async throws
     func readSemanticTree() throws -> PDDAXSemanticTree
     func readSemanticTreeForObservation() throws -> PDDAXSemanticTree
+    func bindElement(_ id: AXElementToken) throws -> @MainActor (AXElementToken) -> Bool
     func performPress(_ id: AXElementToken) throws
     func scrollToVisible(_ id: AXElementToken) throws -> Bool
     func setValue(_ text: String, on id: AXElementToken) throws
@@ -124,6 +155,7 @@ extension PDDAXBackend {
     func prepareForeground() async throws {}
     func requestAccessibilityRefresh() throws {}
     func readSemanticTreeForObservation() throws -> PDDAXSemanticTree { try readSemanticTree() }
+    func bindElement(_ id: AXElementToken) throws -> @MainActor (AXElementToken) -> Bool { { $0 == id } }
     func scrollToVisible(_ id: AXElementToken) throws -> Bool { false }
 }
 
@@ -206,6 +238,14 @@ enum PDDAXRootWindowPreference {
 
 @MainActor
 final class LivePDDAXBackend: PDDAXBackend {
+    func bindElement(_ id: AXElementToken) throws -> @MainActor (AXElementToken) -> Bool {
+        guard let bound = elements[id] else { throw PDDAXBackendError.staleElement }
+        return { [weak self] current in
+            guard let element = self?.elements[current] else { return false }
+            return CFEqual(bound, element)
+        }
+    }
+
     func requestAccessibilityRefresh() throws {
         guard AXIsProcessTrusted() else { throw AXTreeReaderError.accessibilityPermissionRequired }
         guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleIdentifier).first else {

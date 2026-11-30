@@ -1385,6 +1385,89 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertEqual(driver.transferredUIDs, ["PDD-transfer", "PDD-transfer"])
     }
 
+    func testReplyThenTransferBoundsProvenPrecommitRetries() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = SchedulerTestClock(Date(timeIntervalSince1970: 100))
+        let uid = "PDD-NAME-transfer-retry-limit"
+        let driver = ControlledAutoReplyDriver(capturesByUID: [uid: [["我要人工客服"]]])
+        driver.discoveries = [.init(uid: uid, hasUnreadEvidence: true)]
+        driver.transferPrecommitFailures = 10
+        let store = AutoReplyStore(rootDirectory: root)
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: TransferReplyGenerator(), store: store,
+            configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 }, now: { clock.value })
+        scheduler.start()
+        defer { scheduler.stop() }
+
+        for attempt in 1...3 {
+            for _ in 0..<80 {
+                await scheduler.tick()
+                if driver.transferredUIDs.count == attempt { break }
+                try await Task.sleep(for: .milliseconds(3))
+            }
+            XCTAssertEqual(driver.transferredUIDs.count, attempt)
+            clock.value = clock.value.addingTimeInterval(15)
+        }
+        for _ in 0..<20 { await scheduler.tick() }
+
+        XCTAssertEqual(driver.transferredUIDs, [uid, uid, uid])
+        XCTAssertEqual(driver.sendCallCount, 1)
+        XCTAssertEqual(try store.load().transferTasks.first?.state, .failed)
+    }
+
+    func testReplyThenTransferResumesReadOnlyVerificationAfterRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = SchedulerTestClock(Date(timeIntervalSince1970: 100))
+        let uid = "PDD-NAME-transfer-verification"
+        let target = "middlePanel_list_1795937090550"
+        let driver = ControlledAutoReplyDriver(capturesByUID: [uid: [[target]]])
+        driver.discoveries = [.init(uid: uid, hasUnreadEvidence: true)]
+        driver.deliveryResults = [.uncertain("reply verification still pending")]
+        let submission = PDDReplyThenTransferAttempt(recipient: "客服乙", recipientIndex: 1,
+            priorNotices: [:], submittedAt: clock.value)
+        driver.replyThenTransferSubmission = submission
+        let store = AutoReplyStore(rootDirectory: root)
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: TransferReplyGenerator(), store: store,
+            configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 }, now: { clock.value })
+        scheduler.start()
+        for _ in 0..<80 {
+            await scheduler.tick()
+            if try store.load().transferTasks.first?.submission != nil { break }
+            try await Task.sleep(for: .milliseconds(3))
+        }
+        let pending = try XCTUnwrap(store.load().transferTasks.first)
+        XCTAssertEqual(pending.submission, submission)
+        XCTAssertEqual(pending.nextAttemptAt, clock.value.addingTimeInterval(2))
+        XCTAssertEqual(driver.transferredUIDs, [uid])
+        XCTAssertEqual(driver.sendCallCount, 1)
+        scheduler.stop()
+
+        let restoredDriver = ControlledAutoReplyDriver(capturesByUID: [:])
+        restoredDriver.replyThenVerificationResults = [.ambiguous("no notice yet"), .confirmed(agentLabel: "客服乙")]
+        let restored = try AutoReplyScheduler(driver: restoredDriver, generator: TransferReplyGenerator(), store: store,
+            configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 }, now: { clock.value })
+        restored.start()
+        defer { restored.stop() }
+        for _ in 0..<5 { await restored.tick() }
+        XCTAssertTrue(restoredDriver.recheckedTransferTargets.isEmpty)
+        clock.value = clock.value.addingTimeInterval(2)
+        for _ in 0..<20 {
+            await restored.tick()
+            if !restoredDriver.recheckedTransferTargets.isEmpty { break }
+        }
+        XCTAssertEqual(try store.load().transferTasks.first?.nextAttemptAt, submission.submittedAt.addingTimeInterval(5))
+        clock.value = submission.submittedAt.addingTimeInterval(5)
+        for _ in 0..<20 {
+            await restored.tick()
+            if try store.load().transferTasks.first?.state == .completed { break }
+        }
+        XCTAssertEqual(try store.load().transferTasks.first?.state, .completed)
+        XCTAssertEqual(restoredDriver.recheckedTransferTargets, [Set([target]), Set([target])])
+        XCTAssertTrue(restoredDriver.transferredUIDs.isEmpty)
+        XCTAssertEqual(restoredDriver.sendCallCount, 0)
+    }
+
     func testFailedTransferIsIsolatedAndDoesNotStopOtherCustomers() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("pdd-transfer-isolated-failure-\(UUID().uuidString)")
@@ -4017,6 +4100,9 @@ final class ControlledAutoReplyDriver: AutoReplyAutomationDriver {
     var sentExpectedCustomerMessageIDs: [Set<String>] = []
     var transferResults: [AutoReplyTransferResult] = []
     var transferPrecommitFailures = 0
+    var replyThenTransferSubmission: PDDReplyThenTransferAttempt?
+    var replyThenVerificationResults: [PDDReplyThenTransferResult] = []
+    var recheckedTransferTargets: [Set<String>] = []
     var unexpectedServiceMessageIDsByUID: [String: [String]] = [:]
     var baselineCustomerCountByUID: [String: Int] = [:]
     var serviceMessageIDsByUID: [String: [String]] = [:]
@@ -4161,6 +4247,30 @@ final class ControlledAutoReplyDriver: AutoReplyAutomationDriver {
         return transferResults.isEmpty
             ? .transferred(agentLabel: "任意客服")
             : transferResults.removeFirst()
+    }
+
+    func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                  excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        if let submission = replyThenTransferSubmission {
+            XCTAssertEqual(expectedCustomerMessageIDs.count, 1)
+            try beforeSubmitting(submission)
+            transferredUIDs.append(uid)
+            return .ambiguous("no notice yet")
+        }
+        switch try await transferToAnyHuman(uid: uid, lease: lease) {
+        case .transferred(let label): return .confirmed(agentLabel: label)
+        case .failed(let detail): return .failed(detail)
+        }
+    }
+
+    func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                attempt: PDDReplyThenTransferAttempt, lease: UIOperationLease
+    ) async throws -> PDDReplyThenTransferResult {
+        try lease.validate()
+        recheckedTransferTargets.append(expectedCustomerMessageIDs)
+        return replyThenVerificationResults.isEmpty ? .ambiguous("no notice yet") : replyThenVerificationResults.removeFirst()
     }
 
     private func makeCapture(uid: String, ids: [String], after cursor: AutoReplyCursor) throws -> AutoReplyCapture {

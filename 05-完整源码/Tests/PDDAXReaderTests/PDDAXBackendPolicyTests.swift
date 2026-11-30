@@ -2,6 +2,21 @@ import XCTest
 @testable import PDDAXReader
 
 final class PDDAXBackendPolicyTests: XCTestCase {
+    @MainActor
+    func testForcedAXRestartLaunchesWithPrivateVideoNetworkLog() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let directory = root.appendingPathComponent("video-network")
+        let log = directory.appendingPathComponent("netlog.json")
+
+        XCTAssertEqual(try LivePDDAXForcedAccessibilityRestarter.launchArguments(networkLogURL: log), [
+            "--force-renderer-accessibility", "--log-net-log=\(log.path)", "--net-log-capture-mode=Default"
+        ])
+        XCTAssertEqual(try files.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int, 0o700)
+        XCTAssertEqual(try files.attributesOfItem(atPath: log.path)[.posixPermissions] as? Int, 0o600)
+    }
+
     func testReadsAXActionsForTransferMenuAndRecipientGroups() {
         for label in ["转移", "无原因直接转移"] {
             XCTAssertTrue(PDDAXActionPolicy.shouldReadActions(role: "AXGroup", value: label, title: nil, domClasses: []))

@@ -723,7 +723,7 @@ final class PDDDiscoveryRecoveryTests: XCTestCase {
         let tailID = "middlePanel_list_1795929596775"
         let cases: [(preview: String, recoverable: Bool)] = [
             ("[玫瑰]", true), ("[微笑]", true), ("[微笑][玫瑰]", true), ("👍🏽", true),
-            ("请问可以打印吗？", false), ("[图片]", false), ("[视频]", false)
+            ("请问可以打印吗？", false), ("[图片]", false), ("[视频]", false), ("[商品]", false)
         ]
         for (preview, recoverable) in cases {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -982,11 +982,16 @@ private final class InvestigationPDD: PDDAXBackend, PDDUnreadEvidenceDetecting {
         }
         if currentA, let emptyATailID {
             func bubble(id: String, sender: String, text: String?) -> AXNodeSnapshot {
-                .init(role: "AXGroup", attributes: [("AXDOMClassList", "[onemsg]"), ("AXDOMIdentifier", id)], children: [
+                let isEmptyCard = text == nil && previewA == "[商品]"
+                let body = AXNodeSnapshot(role: "AXGroup",
+                    attributes: [("AXDOMClassList", isEmptyCard ? "[operate-bar]" : "[msg-content-box]")]
+                        + (text.map { [("AXValue", $0)] } ?? []),
+                    children: isEmptyCard ? [.init(role: "AXStaticText", attributes: [("AXValue", "查看商品规格")])] : [])
+                return .init(role: "AXGroup", attributes: [("AXDOMClassList", "[onemsg]"), ("AXDOMIdentifier", id)], children: [
                     .init(role: "AXGroup", attributes: [("AXDOMClassList", "[\(sender)]")], children: [
-                        .init(role: "AXGroup", attributes: [("AXDOMClassList", "[msg-content]")], children: [
-                            .init(role: "AXGroup", attributes: [("AXDOMClassList", "[msg-content-box]")]
-                                + (text.map { [("AXValue", $0)] } ?? []))])])])
+                        .init(role: "AXGroup", attributes: [
+                            ("AXDOMClassList", isEmptyCard ? "[msg-content,good-card]" : "[msg-content]")
+                        ], children: [body])])])
             }
             base = .init(rootSnapshot: .init(role: "AXWindow", children: base.rootSnapshot.children + [
                 bubble(id: "middlePanel_list_serviceA", sender: "cs-item", text: "已回复"),

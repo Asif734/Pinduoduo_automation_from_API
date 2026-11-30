@@ -49,7 +49,7 @@ enum PDDAXIncomingTransfer {
         return name.isEmpty ? nil : name
     }
 
-    struct TransferNotice: Hashable {
+    struct TransferNotice: Codable, Hashable, Sendable {
         let recipient: String
         let marker: String
         let hasStableID: Bool
@@ -62,15 +62,21 @@ enum PDDAXIncomingTransfer {
         var rowID = rowID
         if root.domClasses.contains("onemsg") {
             guard PDDChatParser.parse(root: root).messages.isEmpty else { return [] }
-            rowID = root.attribute(named: "AXDOMIdentifier") ?? rowID
+            rowID = transferNoticeID(in: root) ?? rowID
         }
         if root.role == "AXStaticText",
            let text = root.attribute(named: "AXValue") ?? root.attribute(named: "AXTitle"),
            let target = recipient(text) {
-            let stableID = root.attribute(named: "AXDOMIdentifier") ?? rowID
+            let stableID = transferNoticeID(in: root) ?? rowID
             return [.init(recipient: target, marker: stableID ?? text, hasStableID: stableID != nil)]
         }
         return root.children.flatMap { transferNotices(in: $0, rowID: rowID) }
+    }
+
+    private static func transferNoticeID(in node: AXNodeSnapshot) -> String? {
+        guard let id = node.attribute(named: "AXDOMIdentifier")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !id.isEmpty else { return nil }
+        return id
     }
 
     static func latestTransferRecipient(in root: AXNodeSnapshot) -> String? {

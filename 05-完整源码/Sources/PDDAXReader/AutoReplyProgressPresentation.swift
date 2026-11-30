@@ -121,6 +121,9 @@ enum AutoReplyProgressPresentation {
     }
 
     static func jobStageName(_ job: AutoReplyJob, jobs: [AutoReplyJob] = []) -> String {
+        if job.lastError?.hasPrefix("转接结果待核对 · ") == true {
+            return BilingualText.lines("转接结果待核对", "Transfer needs verification")
+        }
         if job.lastError?.hasPrefix("等待人工转接 · ") == true {
             return BilingualText.lines("托管生成失败 · 等待人工转接", "Hosted generation failed · Handoff queued")
         }

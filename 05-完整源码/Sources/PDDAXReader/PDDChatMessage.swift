@@ -22,6 +22,7 @@ struct PDDChatMessage: Codable, Equatable, Sendable {
     let kind: ChatContentKind
     let capturedAt: Date
     var fromEmojiPreview: Bool? = nil
+    var fromProductCard: Bool? = nil
 }
 
 struct PDDChatParseResult: Equatable {

@@ -229,6 +229,15 @@ final class PDDLiveTransferMenuReader: PDDTransferMenuReading {
 @MainActor
 protocol PDDTransferMenuSubmitting: AnyObject {
     func submit(uid: String, anchor: CGRect, lease: UIOperationLease) async throws
+    func submit(uid: String, anchor: CGRect, lease: UIOperationLease,
+                beforeSubmitting: (PDDAXSemanticTree) throws -> Void) async throws
+}
+
+extension PDDTransferMenuSubmitting {
+    func submit(uid: String, anchor: CGRect, lease: UIOperationLease,
+                beforeSubmitting: (PDDAXSemanticTree) throws -> Void) async throws {
+        throw PDDTransferPrecommitError(detail: "转移菜单无法记录提交意图")
+    }
 }
 
 @MainActor
@@ -247,6 +256,11 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
     }
 
     func submit(uid: String, anchor: CGRect, lease: UIOperationLease) async throws {
+        try await submit(uid: uid, anchor: anchor, lease: lease, beforeSubmitting: { _ in })
+    }
+
+    func submit(uid: String, anchor: CGRect, lease: UIOperationLease,
+                beforeSubmitting: (PDDAXSemanticTree) throws -> Void) async throws {
         var selectedReason: CGRect?
         for attempt in 1...4 {
             try lease.validate()
@@ -259,14 +273,17 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             }
             if let control = PDDTransferMenuControls.axControl(in: tree.nodes,
                 label: PDDTransferMenuControls.reason, anchor: anchor) {
+                try beforeSubmitting(tree)
                 try press(control, uid: uid, step: "transfer-no-reason-selected", lease: lease)
                 selectedReason = control.frame
                 break
             }
             let lines = try await reader.controls(anchor: anchor)
             try lease.validate()
-            guard PDDAXControlSelection.isTransferDialogVisible(in: try backend.readSemanticTree().nodes) else { return }
+            let current = try backend.readSemanticTree()
+            guard PDDAXControlSelection.isTransferDialogVisible(in: current.nodes) else { return }
             if let rect = PDDTransferMenuControls.reasonControl(in: lines, anchor: anchor) {
+                try beforeSubmitting(current)
                 try click(rect, uid: uid, step: "transfer-no-reason-selected", lease: lease)
                 selectedReason = rect
                 break
@@ -284,6 +301,7 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             guard PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else { return }
             if let row = PDDTransferMenuControls.combinedReasonRow(in: tree.nodes, anchor: anchor),
                let send = PDDTransferMenuControls.combinedRowSend(in: tree.nodes, row: row) {
+                try beforeSubmitting(tree)
                 try press(send, uid: uid, step: "transfer-final-send-clicked", lease: lease)
                 return
             }
@@ -291,6 +309,7 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
                 label: PDDTransferMenuControls.reason, anchor: anchor)?.frame ?? selectedReason
             if let control = PDDTransferMenuControls.axControl(in: tree.nodes,
                 label: "发送", anchor: anchor, reasonFrame: reasonFrame) {
+                try beforeSubmitting(tree)
                 try press(control, uid: uid, step: "transfer-final-send-clicked", lease: lease)
                 return
             }
@@ -309,6 +328,7 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             // locate Send inside it; it need not recognize every other reason again.
             if previousRow != nil, let row = currentRow,
                let send = PDDTransferMenuControls.combinedRowSend(in: lines, row: row.frame) {
+                try beforeSubmitting(current)
                 try click(send, uid: uid, step: "transfer-final-send-clicked", lease: lease,
                     route: "AX-combined-row-OCR")
                 return
@@ -316,6 +336,7 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             // Re-locate the reason on the latest screenshot; menu placement can change.
             if let reason = PDDTransferMenuControls.reasonControl(in: lines, anchor: anchor),
                let send = PDDTransferMenuControls.sendControl(in: lines, reason: reason) {
+                try beforeSubmitting(current)
                 try click(send, uid: uid, step: "transfer-final-send-clicked", lease: lease)
                 return
             }

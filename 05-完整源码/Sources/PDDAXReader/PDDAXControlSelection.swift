@@ -183,12 +183,13 @@ enum PDDAXControlSelection {
     }
 
     static func eligibleTransferActions<ID: Hashable>(
-        in nodes: [PDDAXSemanticNode<ID>]
+        in nodes: [PDDAXSemanticNode<ID>], currentAgent: String? = nil
     ) throws -> [PDDOrdinaryTransferAction<ID>] {
         try ordinaryTransferActions(in: nodes).filter { action in
-            action.agentLabel != "未命名客服" && !action.routingLabels.contains { label in
+            action.agentLabel != "未命名客服" && action.agentLabel != currentAgent && !action.routingLabels.contains { label in
                 let accountName = label.split(maxSplits: 1, whereSeparator: { $0 == ":" || $0 == "：" }).first
-                return accountName?.trimmingCharacters(in: .whitespacesAndNewlines) == "主账号"
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                return accountName == "主账号" || (currentAgent != nil && accountName == currentAgent)
             }
         }
     }
@@ -230,7 +231,7 @@ enum PDDAXControlSelection {
         return nodes[0].id
     }
 
-    private static func transferDialog<ID: Hashable>(
+    static func transferDialog<ID: Hashable>(
         in nodes: [PDDAXSemanticNode<ID>]
     ) -> PDDAXSemanticNode<ID>? {
         if let explicitlyLabelled = nodes.first(where: { node in

@@ -111,6 +111,97 @@ final class PDDAXConversationDriverTests: XCTestCase {
         XCTAssertTrue(backend.pressedIDs.isEmpty)
     }
 
+    func testRecentProductCardWithoutUnreadIsStagedBeforeRestartAndSentAsText() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = PerUserChatStore(rootDirectory: root)
+        let uid = PDDConversationKey.make(locator: .init(nickname: "刮***"))
+        let tree = selectedProductChat(messages: [
+            customer("older"), service("reply"), customer("context"), productCard("1795937090550")
+        ], identifier: nil)
+        let clock = Date(timeIntervalSince1970: 1_795_937_149)
+        let cardID = "middlePanel_list_1795937090550"
+        let backend = FakePDDAXBackend(trees: [tree])
+        let driver = PDDAXConversationDriver(backend: backend, chatStore: store, allowedUIDs: nil,
+            unreadEvidence: FakePDDUnreadEvidence(rows: []), now: { clock })
+
+        let discoveries = try await driver.discover()
+        XCTAssertEqual(discoveries.first?.uid, uid)
+        XCTAssertEqual(discoveries.first?.hasUnreadEvidence, false)
+        XCTAssertEqual(discoveries.first?.hasUncapturedCustomerMessages, true)
+        XCTAssertEqual(discoveries.first?.verifiedMessageIDs, [cardID])
+        XCTAssertTrue(backend.pressedIDs.isEmpty)
+        XCTAssertTrue(try store.loadAXFirst(uid: uid).isEmpty)
+
+        let partialCard = productCard("1795937090550", includesURL: false)
+        try PDDVerifiedCaptureInbox(root: root).stage(uid: uid, locator: .init(nickname: "刮***"),
+            messages: PDDChatParser.parse(root: partialCard, capturedAt: clock).messages,
+            snapshot: tree.rootSnapshot, unread: false, at: clock)
+
+        let restarted = PDDAXConversationDriver(backend: FakePDDAXBackend(trees: []),
+            chatStore: store, allowedUIDs: nil, now: { clock.addingTimeInterval(600) })
+        let restored = try await restarted.discover()
+        XCTAssertEqual(restored.first?.hasUncapturedCustomerMessages, true)
+        XCTAssertEqual(restored.first?.verifiedMessageIDs, [cardID])
+        XCTAssertEqual(restarted.verifiedTextCaptureUIDs(after: [uid: .empty]), [uid])
+        let staged = try await restarted.captureVerifiedInbox(uid: uid, after: .empty)
+        let capture = try XCTUnwrap(staged)
+        XCTAssertEqual(capture.fullHistory.map(\.id), ["middlePanel_list_older", "middlePanel_list_reply", "middlePanel_list_context", cardID])
+        XCTAssertEqual(capture.batch?.events.map(\.messageID), [cardID])
+        XCTAssertEqual(capture.batch?.events.first?.kind, .link)
+        let expected = """
+        [商品卡片]
+        商品ID：3956183219
+        商品名称：M880考勤机
+        价格：￥213 /2人团
+        链接：https://mobile.yangkeduo.com/goods.html?goods_id=3956183219
+        """
+        XCTAssertEqual(capture.batch?.events.first?.content, expected)
+        let outbox = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: UUID(), capture: capture)
+        let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: outbox.requestJSON)
+        XCTAssertEqual(request.targetMessageIds, [cardID])
+        XCTAssertEqual(request.messages.map(\.text), ["older", "reply", "context", expected])
+        XCTAssertTrue(request.media.isEmpty)
+
+        try CustomerMessageReceipts(root: root).capture(capture)
+        try restarted.acknowledgeDiscoveryCapture(capture)
+        let duplicate = try await driver.discover()
+        XCTAssertFalse(duplicate.contains(where: \.hasUncapturedCustomerMessages))
+    }
+
+    func testOpenProductCardRecoveryRequiresNewNativeIDAfterLatestService() async throws {
+        let card = productCard("1795937090550", includesURL: false)
+        let cardID = "middlePanel_list_1795937090550"
+        let clock = Date(timeIntervalSince1970: 1_795_937_149)
+        for evidence in ["stale", "answered", "receipt", "closed", "non-native"] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let uid = PDDConversationKey.make(locator: .init(domIdentifier: "buyer-product", nickname: "刮***"))
+            let ids = try XCTUnwrap(PDDChatParser.parse(root: card).messages.first)
+            if evidence == "receipt" {
+                try CustomerMessageReceipts(root: root).observe(uid: uid, messages: [ids])
+            }
+            if evidence == "closed" {
+                try await CustomerTransferPolicyStore.shared.omitMessages(root: root, uid: uid, messageIDs: [cardID])
+            }
+            let messages = evidence == "answered" ? [card, service("1795937090551")]
+                : [evidence == "non-native" ? productCard("missing-date", includesURL: false) : card]
+            let backend = FakePDDAXBackend(trees: [selectedProductChat(messages: messages)])
+            let driver = PDDAXConversationDriver(backend: backend, chatStore: .init(rootDirectory: root), allowedUIDs: nil,
+                unreadEvidence: FakePDDUnreadEvidence(rows: []), now: {
+                    evidence == "stale" ? clock.addingTimeInterval(180) : clock
+                })
+            if evidence != "stale" {
+                driver.restoreConversationCaptureState(baselinedUIDs: [uid], knownServiceMessageIDsByUID: [:])
+            }
+
+            let discoveries = try await driver.discover()
+            XCTAssertFalse(discoveries.contains(where: \.hasUncapturedCustomerMessages), evidence)
+            XCTAssertTrue(try PDDVerifiedCaptureInbox(root: root).entries().isEmpty, evidence)
+            XCTAssertTrue(backend.pressedIDs.isEmpty, evidence)
+        }
+    }
+
     func testSendObservationPersistsNewCustomerForSubmissionAudit() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1438,6 +1529,41 @@ final class PDDAXConversationDriverTests: XCTestCase {
 
     private func customer(_ id: String) -> AXNodeSnapshot { chatMessage(id: id, customer: true) }
     private func service(_ id: String) -> AXNodeSnapshot { chatMessage(id: id, customer: false) }
+
+    private func productCard(_ id: String, includesURL: Bool = true) -> AXNodeSnapshot {
+        func text(_ value: String) -> AXNodeSnapshot { .init(role: "AXStaticText", attributes: [("AXValue", value)]) }
+        let url = "https://mobile.yangkeduo.com/goods.html?goods_id=3956183219"
+        return .init(role: "AXGroup", attributes: [("AXDOMClassList", "[clearfix,onemsg]"),
+            ("AXDOMIdentifier", "middlePanel_list_\(id)")], children: [
+            .init(role: "AXGroup", attributes: [("AXDOMClassList", "[buyer-item]")], children: [
+                .init(role: "AXGroup", attributes: [("AXDOMClassList", "[msg-content,good-card,clearfix]")], children: [
+                    .init(role: "AXGroup", attributes: [("AXDOMClassList", "[good-id]")], children: [
+                        text("商品ID：3956183219"), .init(role: "AXGroup",
+                            attributes: [("AXDOMClassList", "[good-copy-btn]")], children: [text("复制")])
+                    ]),
+                    .init(role: "AXLink", attributes: [
+                        ("AXDOMClassList", "[good-detail]"), ("AXDescription", "M880考勤机 ￥213 /2人团")
+                    ] + (includesURL ? [("AXURL", url)] : []), children: [
+                        .init(role: "AXImage", attributes: [("AXDescription", "/thumbnail.jpg")]),
+                        .init(role: "AXGroup", attributes: [("AXDOMClassList", "[good-name]")], children: [text("M880考勤机")]),
+                        .init(role: "AXGroup", attributes: [("AXDOMClassList", "[good-intro]")], children: [text("￥213"), text("/2人团")])
+                    ]),
+                    .init(role: "AXGroup", attributes: [("AXDOMClassList", "[operate-bar]")],
+                        children: [text("查看商品规格")])
+                ])
+            ])
+        ])
+    }
+
+    private func selectedProductChat(messages: [AXNodeSnapshot], identifier: String? = "buyer-product") -> PDDAXSemanticTree {
+        let snapshot = verifiedChatTree(nickname: "刮***", identifier: identifier, messages: messages).rootSnapshot
+        return .init(rootSnapshot: snapshot, nodes: [
+            semantic(1, role: "AXGroup", classes: ["chat-list-box"]),
+            semantic(2, parent: 1, role: "AXGroup", identifier: identifier,
+                classes: ["chat-item-box", "active"], actions: ["AXPress"]),
+            semantic(3, parent: 2, role: "AXStaticText", value: "刮***", classes: ["chat-nickname"])
+        ] + usableChatTree().nodes)
+    }
 
     private func imageMessage(_ id: String, customer: Bool) -> AXNodeSnapshot {
         return AXNodeSnapshot(

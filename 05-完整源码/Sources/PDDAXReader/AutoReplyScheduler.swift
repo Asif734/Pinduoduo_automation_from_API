@@ -21,6 +21,13 @@ enum AutoReplyTransferResult: Equatable, Sendable {
     case failed(String)
 }
 
+enum PDDReplyThenTransferResult: Equatable, Sendable {
+    case confirmed(agentLabel: String)
+    case explicitRejection(String)
+    case ambiguous(String)
+    case failed(String)
+}
+
 enum AutoReplyJobDeletionError: LocalizedError {
     case unavailable
     var errorDescription: String? {
@@ -61,6 +68,13 @@ protocol AutoReplyAutomationDriver: AnyObject {
     func transferToAnyHuman(
         uid: String, lease: UIOperationLease
     ) async throws -> AutoReplyTransferResult
+    func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                  excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult
+    func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                attempt: PDDReplyThenTransferAttempt, lease: UIOperationLease
+    ) async throws -> PDDReplyThenTransferResult
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff?
     func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
@@ -108,6 +122,22 @@ protocol AutoReplyAutomationDriver: AnyObject {
 }
 
 extension AutoReplyAutomationDriver {
+    func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                  excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        switch try await transferToAnyHuman(uid: uid, lease: lease) {
+        case .transferred(let agentLabel): .confirmed(agentLabel: agentLabel)
+        case .failed(let detail): .failed(detail)
+        }
+    }
+
+    func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
+                                attempt: PDDReplyThenTransferAttempt, lease: UIOperationLease
+    ) async throws -> PDDReplyThenTransferResult {
+        .ambiguous("当前驱动无法核对转接结果")
+    }
+
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { nil }
     func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult {
         .failed("驱动未配置捕获超时转接")
@@ -1461,7 +1491,9 @@ final class AutoReplyScheduler: ObservableObject {
                 state.jobs[index].deliveryOutcome = .sent
                 state.jobs[index].confirmedServiceMessageID = id
                 state.jobs[index].nextAttemptAt = nil
-                state.jobs[index].lastError = nil
+                if state.jobs[index].lastError?.hasPrefix("转接结果待核对 · ") != true {
+                    state.jobs[index].lastError = nil
+                }
                 try CustomerMessageReceipts(root: store.rootDirectory).replied(job.capture, at: occurredAt)
                 state.confirmedAutoReplyMessageIDsByUID[job.uid, default: []].insert(id)
                 if let boundary = batch.incomingHandoffKey {
@@ -1622,6 +1654,7 @@ final class AutoReplyScheduler: ObservableObject {
             appendEvent(uid: uid, kind: "reply-omitted-customer-absent", detail: "job=\(id) absent_seconds=\(Int(date.timeIntervalSince(state.jobs[index].customerMissingSince ?? date))) sent=false")
         }
         for index in state.transferTasks.indices where state.transferTasks[index].uid == uid && state.transferTasks[index].state == .pending {
+            guard state.transferTasks[index].submission == nil else { continue }
             state.transferTasks[index].state = .failed
         }
         state.pendingCaptureRequests.removeAll { $0.uid == uid }
@@ -1646,6 +1679,7 @@ final class AutoReplyScheduler: ObservableObject {
         return state.transferTasks.indices
             .filter { state.transferTasks[$0].state == .pending }
             .filter { state.transferTasks[$0].hostedHandoffStartedAt == nil }
+            .filter { state.transferTasks[$0].verificationRequiredAt == nil }
             .filter { state.transferTasks[$0].nextAttemptAt.map { $0 <= now() } ?? true }
             .filter { !PDDConversationIdentityStore.isSharedVisitorUID(state.transferTasks[$0].uid) }
             .filter { taskIndex in
@@ -1663,47 +1697,53 @@ final class AutoReplyScheduler: ObservableObject {
         guard state.transferTasks.indices.contains(index) else { return }
         let task = state.transferTasks[index]
         let hostedFailure = task.hostedFailureCode != nil
-        let hostedTargets = state.jobs.first { $0.id == task.sourceJobID }?.capture.batch?.customerMessageIDs ?? []
+        let source = state.jobs.first { $0.id == task.sourceJobID }
+        let targets = source?.capture.batch?.customerMessageIDs ?? []
+        let apiHandoff = !hostedFailure && source?.replyAction == .replyThenTransfer
         if hostedFailure {
             // Persist intent before entering the transfer UI. If the process
             // stops after a click, the restart leaves the result for review.
             state.transferTasks[index].hostedHandoffStartedAt = now()
             try persist(sendCritical: true)
         }
-        appendEvent(uid: task.uid, kind: "transfer-started", detail: "routing=rotation task=\(task.id)")
         let result: AutoReplyTransferResult
-        do {
-            result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
-                if hostedFailure {
-                    return try await driver.transferHostedFailure(uid: task.uid,
-                        expectedCustomerMessageIDs: hostedTargets, lease: lease)
+        if apiHandoff {
+            guard let outcome = try await executeReplyThenTransfer(at: index, targets: targets) else { return }
+            result = outcome
+        } else {
+            appendEvent(uid: task.uid, kind: "transfer-started", detail: "routing=rotation task=\(task.id)")
+            do {
+                result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
+                    if hostedFailure {
+                        return try await driver.transferHostedFailure(uid: task.uid,
+                            expectedCustomerMessageIDs: targets, lease: lease)
+                    }
+                    return try await driver.transferToAnyHuman(uid: task.uid, lease: lease)
                 }
-                return try await driver.transferToAnyHuman(uid: task.uid, lease: lease)
-            }
-        } catch let error as PDDTransferPrecommitError {
-            if hostedFailure, task.nextAttemptAt != nil {
+            } catch let error as PDDTransferPrecommitError {
+                if hostedFailure, task.nextAttemptAt != nil {
+                    state.transferTasks[index].state = .failed
+                    markHostedHandoffForReview(task)
+                    appendEvent(uid: task.uid, kind: "transfer-failed", detail: "转接目标无法核对；需人工跟进：\(error.localizedDescription)")
+                    try persist()
+                    return
+                }
+                state.transferTasks[index].hostedHandoffStartedAt = nil
+                state.transferTasks[index].nextAttemptAt = now().addingTimeInterval(15)
+                appendEvent(uid: task.uid, kind: "transfer-precommit-retry-deferred",
+                    detail: "No transfer control invoked; retry_in=15s; other customers continue; \(error.localizedDescription)")
+                try persist()
+                return
+            } catch {
                 state.transferTasks[index].state = .failed
                 markHostedHandoffForReview(task)
-                appendEvent(uid: task.uid, kind: "transfer-failed", detail: "转接目标无法核对；需人工跟进：\(error.localizedDescription)")
+                appendEvent(uid: task.uid, kind: "transfer-failed",
+                    detail: "转人工任务失败，已隔离且继续处理其他客户：\(error.localizedDescription)")
                 try persist()
                 return
             }
-            state.transferTasks[index].hostedHandoffStartedAt = nil
-            state.transferTasks[index].nextAttemptAt = now().addingTimeInterval(15)
-            appendEvent(uid: task.uid, kind: "transfer-precommit-retry-deferred",
-                detail: "No transfer control invoked; retry_in=15s; other customers continue; \(error.localizedDescription)")
-            try persist()
-            return
-        } catch {
-            state.transferTasks[index].state = .failed
-            markHostedHandoffForReview(task)
-            appendEvent(
-                uid: task.uid, kind: "transfer-failed",
-                detail: "转人工任务失败，已隔离且继续处理其他客户：\(error.localizedDescription)"
-            )
-            try persist()
-            return
         }
+        state.transferTasks[index].nextAttemptAt = nil
         switch result {
         case .transferred(let agentLabel):
             // Close all work already observed for this customer. Returning to this
@@ -1736,7 +1776,7 @@ final class AutoReplyScheduler: ObservableObject {
                 }
                 if hostedFailure, state.jobs[jobIndex].state == .quarantined,
                    let ids = state.jobs[jobIndex].capture.batch?.customerMessageIDs, !ids.isEmpty,
-                   ids.isSubset(of: hostedTargets), !state.jobs[jobIndex].sendWasInvoked {
+                   ids.isSubset(of: targets), !state.jobs[jobIndex].sendWasInvoked {
                     state.jobs[jobIndex].state = .completed
                     state.jobs[jobIndex].deliveryOutcome = .notSent
                     let failure = state.jobs[jobIndex].lastError ?? ""
@@ -1769,6 +1809,96 @@ final class AutoReplyScheduler: ObservableObject {
         }
         syncJobs()
         try persist()
+    }
+
+    private func executeReplyThenTransfer(at index: Int, targets: Set<String>) async throws -> AutoReplyTransferResult? {
+        let task = state.transferTasks[index]
+        let result: PDDReplyThenTransferResult
+        do {
+            if let submission = task.submission {
+                result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
+                    try await driver.verifyReplyThenHandoff(uid: task.uid, expectedCustomerMessageIDs: targets,
+                        attempt: submission, lease: lease)
+                }
+            } else {
+                appendEvent(uid: task.uid, kind: "transfer-started", detail: "routing=rotation task=\(task.id)")
+                result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
+                    try await driver.transferReplyThenHandoff(uid: task.uid, expectedCustomerMessageIDs: targets,
+                        excludedRecipients: Set([task.rejectedRecipient].compactMap { $0 }), lease: lease
+                    ) { submission in
+                        try lease.validate()
+                        guard self.state.transferTasks.indices.contains(index),
+                              self.state.transferTasks[index].id == task.id,
+                              self.state.transferTasks[index].submission == nil else { throw CancellationError() }
+                        self.state.transferTasks[index].submission = submission
+                        self.state.transferTasks[index].verificationChecks = nil
+                        self.state.transferTasks[index].nextAttemptAt = submission.submittedAt.addingTimeInterval(2)
+                        try self.persist(sendCritical: true)
+                    }
+                }
+            }
+        } catch let error as PDDTransferPrecommitError where state.transferTasks[index].submission == nil {
+            let failures = (task.precommitFailures ?? 0) + 1
+            state.transferTasks[index].precommitFailures = failures
+            guard failures < 3 else { return .failed(error.localizedDescription) }
+            state.transferTasks[index].nextAttemptAt = now().addingTimeInterval(15)
+            appendEvent(uid: task.uid, kind: "transfer-precommit-retry-deferred",
+                detail: "No transfer submitted; retry_in=15s; \(error.localizedDescription)")
+            try persist()
+            return nil
+        } catch {
+            if state.transferTasks[index].submission != nil {
+                try deferReplyThenTransferVerification(at: index, didCheck: task.submission != nil,
+                    detail: error.localizedDescription)
+                return nil
+            }
+            if error is CancellationError { return nil }
+            return .failed(error.localizedDescription)
+        }
+
+        switch result {
+        case .confirmed(let agentLabel):
+            return .transferred(agentLabel: agentLabel)
+        case .explicitRejection(let detail):
+            guard task.rejectedRecipient == nil, let rejected = state.transferTasks[index].submission else {
+                return .failed(detail)
+            }
+            state.transferTasks[index].rejectedRecipient = rejected.recipient
+            state.transferTasks[index].submission = nil
+            state.transferTasks[index].verificationChecks = nil
+            state.transferTasks[index].nextAttemptAt = now()
+            appendEvent(uid: task.uid, kind: "transfer-recipient-rejected",
+                detail: "recipient=\(rejected.recipient); try next eligible agent; \(detail)")
+            try persist(sendCritical: true)
+            return nil
+        case .ambiguous(let detail), .failed(let detail):
+            guard state.transferTasks[index].submission != nil else { return .failed(detail) }
+            try deferReplyThenTransferVerification(at: index, didCheck: task.submission != nil, detail: detail)
+            return nil
+        }
+    }
+
+    private func deferReplyThenTransferVerification(at index: Int, didCheck: Bool, detail: String) throws {
+        let task = state.transferTasks[index]
+        guard let submission = task.submission else { return }
+        let checks = (task.verificationChecks ?? 0) + (didCheck ? 1 : 0)
+        let offsets: [TimeInterval] = [2, 5, 10]
+        state.transferTasks[index].verificationChecks = checks
+        if offsets.indices.contains(checks) {
+            state.transferTasks[index].nextAttemptAt = submission.submittedAt.addingTimeInterval(offsets[checks])
+            appendEvent(uid: task.uid, kind: "transfer-verification-pending",
+                detail: "task=\(task.id) recipient=\(submission.recipient) checks=\(checks); \(detail)")
+        } else {
+            state.transferTasks[index].nextAttemptAt = nil
+            state.transferTasks[index].verificationRequiredAt = now()
+            if let jobIndex = state.jobs.firstIndex(where: { $0.id == task.sourceJobID }) {
+                state.jobs[jobIndex].lastError = "转接结果待核对 · \(submission.recipient) · \(detail)"
+                syncJobs()
+            }
+            appendEvent(uid: task.uid, kind: "transfer-verification-required",
+                detail: "转接结果待核对 / Transfer needs verification · recipient=\(submission.recipient); \(detail)")
+        }
+        try persist(sendCritical: true)
     }
 
     private func deliverJob(at index: Int) async throws {
@@ -1851,13 +1981,18 @@ final class AutoReplyScheduler: ObservableObject {
             if outgoingImages.isEmpty, driver.supportsTextDeliveryTracking,
                let attempt = try? PDDTextDeliveryAttemptStore(root: store.rootDirectory).load(deliveryID),
                attempt.uid == uid, attempt.replySHA256 == PDDTextDeliveryAttempt.hash(reply), !attempt.mayHaveSent {
-                state.jobs[index].state = .ready
-                state.jobs[index].deliveryOutcome = .notSent
-                state.jobs[index].sendWasInvoked = false
-                state.jobs[index].durableAttemptOperationID = nil
-                state.jobs[index].nextAttemptAt = now().addingTimeInterval(5)
-                state.jobs[index].lastError = "发送前中断；未发送回复已保留"
-                appendEvent(uid: uid, kind: "reply-pre-send-interruption-retained", detail: "job=\(deliveryID)")
+                if isRunning, state.jobs[index].replyAction == .replyThenTransfer {
+                    removeUnnecessaryPreSendTail(uid: uid, cursor: batch.endCursor, deliveryID: deliveryID)
+                    try completeUnsentReplyBeforeTransfer(at: index, reason: error.localizedDescription)
+                } else {
+                    state.jobs[index].state = .ready
+                    state.jobs[index].deliveryOutcome = .notSent
+                    state.jobs[index].sendWasInvoked = false
+                    state.jobs[index].durableAttemptOperationID = nil
+                    state.jobs[index].nextAttemptAt = now().addingTimeInterval(5)
+                    state.jobs[index].lastError = "发送前中断；未发送回复已保留"
+                    appendEvent(uid: uid, kind: "reply-pre-send-interruption-retained", detail: "job=\(deliveryID)")
+                }
             } else {
                 try finalizeUncertainSend(at: index, batch: batch, reason: "发送执行失败：\(error.localizedDescription)")
             }
@@ -1901,14 +2036,7 @@ final class AutoReplyScheduler: ObservableObject {
         case .failedBeforeSend(let reason):
             if outgoingImages.isEmpty { removeUnnecessaryPreSendTail(uid: uid, cursor: batch.endCursor, deliveryID: deliveryID) }
             if state.jobs[index].replyAction == .replyThenTransfer {
-                state.jobs[index].state = .completed
-                state.jobs[index].deliveryOutcome = .notSent
-                state.jobs[index].lastError = "回复尝试一次后未发送：\(reason)；转人工任务不受影响"
-                state.jobs[index].nextAttemptAt = nil
-                state.jobs[index].durableAttemptOperationID = nil
-                state.jobs[index].sendWasInvoked = false
-                _ = state.advanceSourceAndPromoteSupplement(at: index)
-                try transactionalStore.archiveTerminal(state.jobs[index])
+                try completeUnsentReplyBeforeTransfer(at: index, reason: reason)
             } else if reason == "客户消息游标已变化" {
                 state.jobs[index].deliveryOutcome = .notSent
                 state.jobs[index].lastError = reason
@@ -1955,6 +2083,17 @@ final class AutoReplyScheduler: ObservableObject {
         }
         syncJobs()
         try persist(sendCritical: true)
+    }
+
+    private func completeUnsentReplyBeforeTransfer(at index: Int, reason: String) throws {
+        state.jobs[index].state = .completed
+        state.jobs[index].deliveryOutcome = .notSent
+        state.jobs[index].lastError = "回复尝试一次后未发送：\(reason)；转人工任务不受影响"
+        state.jobs[index].nextAttemptAt = nil
+        state.jobs[index].durableAttemptOperationID = nil
+        state.jobs[index].sendWasInvoked = false
+        _ = state.advanceSourceAndPromoteSupplement(at: index)
+        try transactionalStore.archiveTerminal(state.jobs[index])
     }
 
     private func removeUnnecessaryPreSendTail(uid: String, cursor: AutoReplyCursor, deliveryID: UUID) {

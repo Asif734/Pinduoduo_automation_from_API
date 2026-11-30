@@ -8,12 +8,30 @@ protocol PDDLiveConversationTransferring: AnyObject {
     ) async throws -> AutoReplyTransferResult
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult
+    func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, excludedRecipients: Set<String>,
+                                  lease: UIOperationLease,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult
+    func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, attempt: PDDReplyThenTransferAttempt,
+                                lease: UIOperationLease) async throws -> PDDReplyThenTransferResult
     func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
                                   verify: @escaping (PDDAXSemanticTree) throws -> Void,
                                   beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult
 }
 
 extension PDDLiveConversationTransferring {
+    func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, excludedRecipients: Set<String>,
+                                  lease: UIOperationLease,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        .failed("转接执行器无法核对已回复会话")
+    }
+
+    func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, attempt: PDDReplyThenTransferAttempt,
+                                lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        .ambiguous("转接执行器无法核对转移结果")
+    }
+
     func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
                                   verify: @escaping (PDDAXSemanticTree) throws -> Void,
                                   beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult {
@@ -44,6 +62,10 @@ struct PDDTransferPrecommitError: LocalizedError {
 
 private struct PDDHostedTransferAlreadyAnswered: LocalizedError {
     var errorDescription: String? { "待转接消息之后已有客服回复；请人工核对是否仍需转接" }
+}
+
+private struct PDDTransferResultObserved: Error {
+    let result: PDDReplyThenTransferResult
 }
 
 enum PDDConversationTransferError: LocalizedError {
@@ -124,6 +146,214 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         }
     }
 
+    func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, excludedRecipients: Set<String>,
+                                  lease: UIOperationLease,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        guard !expectedCustomerMessageIDs.isEmpty else { return .failed("缺少原会话客户消息") }
+        func verify(_ tree: PDDAXSemanticTree) throws {
+            guard matchesReplyHandoffChat(uid: uid, targets: expectedCustomerMessageIDs, in: tree) else {
+                throw PDDTransferPrecommitError(detail: "无法核对原会话身份，未提交转移")
+            }
+        }
+        var attempt: PDDReplyThenTransferAttempt?
+        do {
+            try checkLease(lease, uid: uid)
+            try await backend.prepareForeground()
+            try checkLease(lease, uid: uid)
+            let initial = try await opener.openAndResolve(uid: uid, expectedCustomerMessageIDs: expectedCustomerMessageIDs)
+            try checkLease(lease, uid: uid)
+            try verify(initial)
+            guard !PDDAXControlSelection.isTransferDialogVisible(in: initial.nodes) else {
+                throw PDDTransferPrecommitError(detail: "转移弹窗已打开，无法核对来源")
+            }
+            guard let agent = PDDAXIncomingTransfer.currentAgent(in: initial.rootSnapshot), !agent.isEmpty,
+                  let history = transferHistory(in: initial.rootSnapshot),
+                  let tailID = history.children.last(where: {
+                      $0.attribute(named: "AXDOMIdentifier")?.hasPrefix("middlePanel_list_") == true
+                  })?.attribute(named: "AXDOMIdentifier") else {
+                throw PDDTransferPrecommitError(detail: "转移前无法核对原会话消息或当前客服账号")
+            }
+            let priorNotices = noticeCounts(in: history)
+            let originalID = PDDConversationSnapshotLocator.activeIdentifier(in: initial.rootSnapshot)
+            let originalLocator = PDDConversationSnapshotLocator.current(in: initial.rootSnapshot)
+
+            let tree = try await openDialog(uid: uid, initial: initial, expectedTargets: nil, lease: lease, verify: verify)
+            try checkLease(lease, uid: uid)
+            guard let dialog = PDDAXControlSelection.transferDialog(in: tree.nodes) else {
+                throw PDDTransferPrecommitError(detail: "原转移弹窗已关闭")
+            }
+            // AX tokens are allocated per read. Bind the actual dialog element
+            // while the chat underneath it can legitimately disappear from AX.
+            let matchesDialog = try backend.bindElement(dialog.id)
+            func verifyOpenDialog(_ current: PDDAXSemanticTree) throws {
+                guard let dialog = PDDAXControlSelection.transferDialog(in: current.nodes),
+                      matchesDialog(dialog.id) else {
+                    throw PDDTransferPrecommitError(detail: "原转移弹窗已关闭或变化")
+                }
+                if let currentAgent = PDDAXIncomingTransfer.currentAgent(in: current.rootSnapshot),
+                   !currentAgent.isEmpty, currentAgent != agent {
+                    throw PDDTransferPrecommitError(detail: "转移时登录客服账号变化")
+                }
+                if let originalID, let currentID = PDDConversationSnapshotLocator.activeIdentifier(in: current.rootSnapshot) {
+                    guard originalID == currentID else {
+                        throw PDDTransferPrecommitError(detail: "转移时切换了原会话")
+                    }
+                } else if let originalLocator, let currentLocator = PDDConversationSnapshotLocator.current(in: current.rootSnapshot),
+                          !originalLocator.couldBeSameDisplayedCustomer(as: currentLocator) {
+                    throw PDDTransferPrecommitError(detail: "转移时切换了原会话")
+                }
+            }
+            try verifyOpenDialog(tree)
+            defer { dismissTransferDialog(uid: uid, lease: lease, verify: verifyOpenDialog) }
+
+            let actions = try PDDAXControlSelection.eligibleTransferActions(in: tree.nodes, currentAgent: agent)
+            let start = nextRecipientIndex(in: actions)
+            let index = (start..<actions.count).first { !excludedRecipients.contains(actions[$0].agentLabel) }
+                ?? (0..<start).first { !excludedRecipients.contains(actions[$0].agentLabel) }
+            guard let index else { return .failed("未找到可转移的其他客服账号") }
+            let action = actions[index]
+            guard let control = tree.nodes.first(where: { $0.id == action.controlID }) else {
+                throw PDDAXSelectionError.missing("客服转移控件")
+            }
+            AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-recipient-selected", detail: action.agentLabel)
+            try press(control, uid: uid, step: "transfer-recipient-clicked")
+            try await sleep(0.15)
+
+            do {
+                try await menuSubmitter.submit(uid: uid, anchor: action.frame, lease: lease) { current in
+                    try checkLease(lease, uid: uid)
+                    try verifyOpenDialog(current)
+                    if let row = try PDDAXControlSelection.ordinaryTransferActions(in: current.nodes).first(where: {
+                        $0.frame.contains(CGPoint(x: action.frame.midX, y: action.frame.midY))
+                    }), row.agentLabel != action.agentLabel {
+                        throw PDDTransferPrecommitError(detail: "转移时选定的接收客服行已变化")
+                    }
+                    if let attempt {
+                        if let observed = replyHandoffResult(uid: uid, attempt: attempt, in: current, allowRejection: true) {
+                            throw PDDTransferResultObserved(result: observed)
+                        }
+                        return
+                    }
+                    let checkpoint = PDDReplyThenTransferAttempt(recipient: action.agentLabel, recipientIndex: index,
+                        priorNotices: priorNotices, submittedAt: Date(),
+                        baselineTailMessageID: tailID, priorRejections: transferRejections(for: action.agentLabel, in: current.rootSnapshot))
+                    try beforeSubmitting(checkpoint)
+                    attempt = checkpoint
+                    AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started", detail: action.agentLabel)
+                }
+            } catch let signal as PDDTransferResultObserved {
+                return signal.result
+            } catch {
+                guard attempt != nil else { throw error }
+                AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-control-failed",
+                    detail: "recipient=\(action.agentLabel) \(error.localizedDescription)")
+            }
+
+            guard let attempt else { throw PDDTransferPrecommitError(detail: "确认转移前菜单已关闭") }
+            for _ in 0..<10 {
+                try checkLease(lease, uid: uid)
+                let current = try backend.readSemanticTree()
+                if matchesReplyHandoffChat(uid: uid, targets: expectedCustomerMessageIDs, in: current),
+                   let result = replyHandoffResult(uid: uid, attempt: attempt, in: current, allowRejection: true) {
+                    return result
+                }
+                try await sleep(0.1)
+            }
+            return .ambiguous("尚未在原会话确认选定客服接收转移")
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as UIOperationLeaseError {
+            throw error
+        } catch {
+            if attempt != nil { return .ambiguous(error.localizedDescription) }
+            throw PDDTransferPrecommitError(detail: error.localizedDescription)
+        }
+    }
+
+    func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, attempt: PDDReplyThenTransferAttempt,
+                                lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        try checkLease(lease, uid: uid)
+        try await backend.prepareForeground()
+        try checkLease(lease, uid: uid)
+        var tree = try backend.readSemanticTree()
+        if !matchesReplyHandoffChat(uid: uid, targets: expectedCustomerMessageIDs, in: tree),
+           !PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes),
+           let reopened = try await opener.openExactForTransferVerification(uid: uid,
+               expectedCustomerMessageIDs: expectedCustomerMessageIDs, lease: lease) {
+            tree = reopened
+        }
+        try checkLease(lease, uid: uid)
+        if matchesReplyHandoffChat(uid: uid, targets: expectedCustomerMessageIDs, in: tree),
+           let result = replyHandoffResult(uid: uid, attempt: attempt, in: tree, allowRejection: false) {
+            return result
+        }
+        return .ambiguous("原会话仍无本次转移的接收凭据")
+    }
+
+    private func checkLease(_ lease: UIOperationLease, uid: String) throws {
+        try Task.checkCancellation()
+        guard lease.uid == uid else { throw UIOperationLeaseError.revoked }
+        try lease.validate()
+    }
+
+    private func matchesReplyHandoffChat(uid: String, targets: Set<String>, in tree: PDDAXSemanticTree) -> Bool {
+        guard !targets.isEmpty, let proof = opener.recipientVerificationReason(
+            uid: uid, expectedCustomerMessageIDs: targets, in: tree) else { return false }
+        return ["ax-customer-id", "ax-conversation-id", "ax-customer-message-id", "ax-incoming-transfer-identity"].contains(proof)
+    }
+
+    private func transferHistory(in root: AXNodeSnapshot) -> AXNodeSnapshot? {
+        func findLists(_ node: AXNodeSnapshot, inChat: Bool = false) -> [AXNodeSnapshot] {
+            let inChat = inChat || node.domClasses.contains("middle-panel")
+            if inChat && node.role == "AXList" && node.domClasses.contains("msg-list") { return [node] }
+            return node.children.flatMap { findLists($0, inChat: inChat) }
+        }
+        let lists = findLists(root)
+        return lists.count == 1 ? lists.first : nil
+    }
+
+    private func replyHandoffResult(uid: String, attempt: PDDReplyThenTransferAttempt, in tree: PDDAXSemanticTree,
+                                    allowRejection: Bool) -> PDDReplyThenTransferResult? {
+        if let history = transferHistory(in: tree.rootSnapshot), let tailID = attempt.baselineTailMessageID,
+           let tail = history.children.firstIndex(where: { $0.attribute(named: "AXDOMIdentifier") == tailID }) {
+            let afterTail = history.children.dropFirst(tail + 1).flatMap { PDDAXIncomingTransfer.transferNotices(in: $0) }
+            let notices = noticeCounts(in: history)
+            if let notice = afterTail.last, notice.recipient == attempt.recipient, isNewNotice(notice, in: notices, after: attempt.priorNotices) {
+                _ = confirmTransfer(uid: uid, account: attempt.recipient, at: attempt.recipientIndex)
+                return .confirmed(agentLabel: attempt.recipient)
+            }
+        }
+        if allowRejection,
+           let detail = transferRejections(for: attempt.recipient, in: tree.rootSnapshot).subtracting(attempt.priorRejections).sorted().first {
+            return .explicitRejection(detail)
+        }
+        return nil
+    }
+
+    private func transferRejections(for recipient: String, in root: AXNodeSnapshot) -> Set<String> {
+        let name = PDDTransferMenuControls.normalized(recipient)
+        var accepted = Set(["转移给\(name)失败", "无法转移给\(name)"])
+        for reason in ["不在线", "已离线", "拒绝接收", "接待人数已达上限"] {
+            for prefix in ["转移失败", "转移会话失败", "会话转移失败"] {
+                accepted.insert("\(prefix)：\(name)\(reason)")
+                accepted.insert("\(prefix):\(name)\(reason)")
+            }
+        }
+        func texts(_ node: AXNodeSnapshot) -> [String] {
+            ["AXValue", "AXTitle", "AXDescription"].compactMap(node.attribute(named:))
+                .filter { !$0.isEmpty } + node.children.flatMap(texts)
+        }
+        func visit(_ node: AXNodeSnapshot) -> [String] {
+            guard node.domClasses.isDisjoint(with: ["onemsg", "buyer-item", "cs-item", "conversation-list", "chat-list-box"]) else { return [] }
+            guard node.role == "AXAlert" else { return node.children.flatMap(visit) }
+            return texts(node).map {
+                PDDTransferMenuControls.normalized($0).trimmingCharacters(in: CharacterSet(charactersIn: "。.!！"))
+            }.filter(accepted.contains)
+        }
+        return Set(visit(root))
+    }
+
     func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
                                   verify: @escaping (PDDAXSemanticTree) throws -> Void,
                                   beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult {
@@ -157,44 +387,21 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         try lease.validate()
 
         if let expectedTargets { try verifyHostedTransferTargets(expectedTargets, in: tree) }
-        var priorNotices = noticeCounts(in: tree)
+        var priorNotices = noticeCounts(in: tree.rootSnapshot)
 
         try beforeInvokingTransfer?()
         if !PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) {
             tree = try await openDialog(uid: uid, initial: tree, expectedTargets: expectedTargets, lease: lease, verify: verify)
         }
         AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-dialog-opened")
-        defer {
-            if (try? lease.validate()) != nil,
-               let current = try? backend.readSemanticTree(),
-               PDDAXControlSelection.isTransferDialogVisible(in: current.nodes) {
-                do {
-                    var dismissed = true
-                    if let close = PDDAXControlSelection.transferDialogCloseControl(in: current.nodes) {
-                        try press(close, uid: uid, step: "transfer-dialog-close-clicked")
-                    } else if let point = PDDAXControlSelection.transferDialogDismissPoint(in: current.nodes) {
-                        // Click only the modal backdrop. Escape is also a PDD close-chat shortcut.
-                        try clicker.click(at: point)
-                    } else {
-                        dismissed = false
-                        AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-dialog-cleanup-unavailable",
-                            detail: "No verified close control or modal backdrop")
-                    }
-                    if dismissed {
-                        AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-dialog-dismissed",
-                            detail: "Remaining transfer dialog dismissal requested; other conversations continue")
-                    }
-                } catch {
-                    AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-dialog-cleanup-failed", detail: error.localizedDescription)
-                }
-            }
-        }
+        defer { dismissTransferDialog(uid: uid, lease: lease) }
 
         var attemptedLabels = Set<String>()
         while true {
             try lease.validate()
             try verify?(tree)
-            let actions = try PDDAXControlSelection.eligibleTransferActions(in: tree.nodes)
+            let actions = try PDDAXControlSelection.eligibleTransferActions(in: tree.nodes,
+                currentAgent: PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot))
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-rotation-candidates",
                 detail: actions.map(\.agentLabel).joined(separator: ","))
             let start = nextRecipientIndex(in: actions)
@@ -217,7 +424,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             guard let control = tree.nodes.first(where: { $0.id == action.controlID }) else {
                 throw PDDAXSelectionError.missing("客服转移控件")
             }
-            priorNotices.merge(noticeCounts(in: tree), uniquingKeysWith: max)
+            priorNotices.merge(noticeCounts(in: tree.rootSnapshot), uniquingKeysWith: max)
             try press(control, uid: uid, step: "transfer-recipient-clicked")
             try await sleep(0.15)
             try lease.validate()
@@ -246,6 +453,31 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                 return .failed("转移弹窗已关闭，但未确认接收客服为选定客服；停止进一步转移")
             }
             tree = confirmation.tree
+        }
+    }
+
+    private func dismissTransferDialog(uid: String, lease: UIOperationLease,
+                                       verify: ((PDDAXSemanticTree) throws -> Void)? = nil) {
+        guard (try? lease.validate()) != nil,
+              let current = try? backend.readSemanticTree(),
+              PDDAXControlSelection.isTransferDialogVisible(in: current.nodes) else { return }
+        do {
+            try verify?(current)
+            try lease.validate()
+            if let close = PDDAXControlSelection.transferDialogCloseControl(in: current.nodes) {
+                try press(close, uid: uid, step: "transfer-dialog-close-clicked")
+            } else if let point = PDDAXControlSelection.transferDialogDismissPoint(in: current.nodes) {
+                // Escape is also a PDD close-chat shortcut; use a verified modal backdrop.
+                try clicker.click(at: point)
+            } else {
+                AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-dialog-cleanup-unavailable",
+                    detail: "No verified close control or modal backdrop")
+                return
+            }
+            AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-dialog-dismissed",
+                detail: "Remaining transfer dialog dismissal requested; other conversations continue")
+        } catch {
+            AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-dialog-cleanup-failed", detail: error.localizedDescription)
         }
     }
 
@@ -355,8 +587,15 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         }
     }
 
-    private func noticeCounts(in tree: PDDAXSemanticTree) -> [PDDAXIncomingTransfer.TransferNotice: Int] {
-        Dictionary(PDDAXIncomingTransfer.transferNotices(in: tree.rootSnapshot).map { ($0, 1) }, uniquingKeysWith: +)
+    private func noticeCounts(in root: AXNodeSnapshot) -> [PDDAXIncomingTransfer.TransferNotice: Int] {
+        Dictionary(PDDAXIncomingTransfer.transferNotices(in: root).map { ($0, 1) }, uniquingKeysWith: +)
+    }
+
+    private func isNewNotice(_ notice: PDDAXIncomingTransfer.TransferNotice,
+                             in current: [PDDAXIncomingTransfer.TransferNotice: Int],
+                             after baseline: [PDDAXIncomingTransfer.TransferNotice: Int]) -> Bool {
+        let earlier = baseline[notice] ?? 0
+        return earlier == 0 || (!notice.hasStableID && current[notice, default: 0] > earlier)
     }
 
     private func waitForTransferResult(
@@ -369,11 +608,9 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             try lease.validate()
             if !PDDAXControlSelection.isTransferDialogVisible(in: latest.nodes) {
                 let notices = PDDAXIncomingTransfer.transferNotices(in: latest.rootSnapshot)
-                if let notice = notices.last, notice.recipient == recipient {
-                    let priorCount = priorNotices[notice] ?? 0
-                    if priorCount == 0 || (!notice.hasStableID && notices.filter { $0 == notice }.count > priorCount) {
-                        return (true, latest)
-                    }
+                if let notice = notices.last, notice.recipient == recipient,
+                   isNewNotice(notice, in: noticeCounts(in: latest.rootSnapshot), after: priorNotices) {
+                    return (true, latest)
                 }
             }
             try await sleep(0.1)

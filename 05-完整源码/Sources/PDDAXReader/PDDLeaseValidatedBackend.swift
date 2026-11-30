@@ -63,6 +63,11 @@ final class LeaseValidatedPDDAXBackend: PDDAXBackend {
         return result
     }
 
+    func bindElement(_ id: AXElementToken) throws -> @MainActor (AXElementToken) -> Bool {
+        try gate.validate()
+        return try base.bindElement(id)
+    }
+
     func performPress(_ id: AXElementToken) throws {
         try gate.validate()
         try base.performPress(id)
