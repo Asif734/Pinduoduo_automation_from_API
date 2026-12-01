@@ -14,12 +14,30 @@ protocol PDDLiveConversationTransferring: AnyObject {
     ) async throws -> PDDReplyThenTransferResult
     func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, attempt: PDDReplyThenTransferAttempt,
                                 lease: UIOperationLease) async throws -> PDDReplyThenTransferResult
+    func transferOfficialEscalation(_ escalation: PDDOfficialEscalation, excludedRecipients: Set<String>,
+                                    lease: UIOperationLease,
+                                    beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult
+    func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
+                                  lease: UIOperationLease) async throws -> PDDReplyThenTransferResult
     func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
                                   verify: @escaping (PDDAXSemanticTree) throws -> Void,
                                   beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult
 }
 
 extension PDDLiveConversationTransferring {
+    func transferOfficialEscalation(_ escalation: PDDOfficialEscalation, excludedRecipients: Set<String>,
+                                    lease: UIOperationLease,
+                                    beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        .failed("转接执行器无法转移平台客服协助会话")
+    }
+
+    func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
+                                  lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        .ambiguous("转接执行器无法核对平台客服协助转移结果")
+    }
+
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, excludedRecipients: Set<String>,
                                   lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
@@ -151,8 +169,47 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult {
         guard !expectedCustomerMessageIDs.isEmpty else { return .failed("缺少原会话客户消息") }
+        return try await transferVerifiedChat(uid: uid, excludedRecipients: excludedRecipients, lease: lease,
+            open: { try await self.opener.openAndResolve(uid: uid, expectedCustomerMessageIDs: expectedCustomerMessageIDs) },
+            matches: { self.matchesReplyHandoffChat(uid: uid, targets: expectedCustomerMessageIDs, in: $0) },
+            beforeSubmitting: beforeSubmitting)
+    }
+
+    func transferOfficialEscalation(_ escalation: PDDOfficialEscalation, excludedRecipients: Set<String>,
+                                    lease: UIOperationLease,
+                                    beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        try await transferVerifiedChat(uid: escalation.uid, excludedRecipients: excludedRecipients, lease: lease,
+            open: { try await self.opener.openOfficialEscalation(escalation) },
+            matches: { escalation.matches($0, requireUnresolved: true) },
+            confirmationMatches: { escalation.matches($0) },
+            previouslyTransferred: { escalation.previousTransferRecipient(in: $0) },
+            beforeSubmitting: beforeSubmitting)
+    }
+
+    func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
+                                  lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        try checkLease(lease, uid: escalation.uid)
+        try await backend.prepareForeground()
+        try checkLease(lease, uid: escalation.uid)
+        let tree = try await opener.openOfficialEscalation(escalation)
+        try checkLease(lease, uid: escalation.uid)
+        if escalation.matches(tree),
+           let result = replyHandoffResult(uid: escalation.uid, attempt: attempt, in: tree, allowRejection: false) {
+            return result
+        }
+        return .ambiguous("原平台客服协助会话仍无本次转移的接收凭据")
+    }
+
+    private func transferVerifiedChat(
+        uid: String, excludedRecipients: Set<String>, lease: UIOperationLease,
+        open: () async throws -> PDDAXSemanticTree, matches: @escaping (PDDAXSemanticTree) -> Bool,
+        confirmationMatches: ((PDDAXSemanticTree) -> Bool)? = nil,
+        previouslyTransferred: ((PDDAXSemanticTree) -> String?)? = nil,
+        beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
         func verify(_ tree: PDDAXSemanticTree) throws {
-            guard matchesReplyHandoffChat(uid: uid, targets: expectedCustomerMessageIDs, in: tree) else {
+            guard matches(tree) else {
                 throw PDDTransferPrecommitError(detail: "无法核对原会话身份，未提交转移")
             }
         }
@@ -161,8 +218,13 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             try checkLease(lease, uid: uid)
             try await backend.prepareForeground()
             try checkLease(lease, uid: uid)
-            let initial = try await opener.openAndResolve(uid: uid, expectedCustomerMessageIDs: expectedCustomerMessageIDs)
+            let initial = try await open()
             try checkLease(lease, uid: uid)
+            if let recipient = previouslyTransferred?(initial) {
+                AutomationStepLog.record(root: logRoot, uid: uid, step: "official-escalation-already-transferred",
+                    detail: recipient)
+                return .confirmed(agentLabel: recipient)
+            }
             try verify(initial)
             guard !PDDAXControlSelection.isTransferDialogVisible(in: initial.nodes) else {
                 throw PDDTransferPrecommitError(detail: "转移弹窗已打开，无法核对来源")
@@ -254,7 +316,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             for _ in 0..<10 {
                 try checkLease(lease, uid: uid)
                 let current = try backend.readSemanticTree()
-                if matchesReplyHandoffChat(uid: uid, targets: expectedCustomerMessageIDs, in: current),
+                if (confirmationMatches.map { $0(current) } ?? matches(current)),
                    let result = replyHandoffResult(uid: uid, attempt: attempt, in: current, allowRejection: true) {
                     return result
                 }

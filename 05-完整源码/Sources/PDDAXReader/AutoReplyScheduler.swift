@@ -6,6 +6,7 @@ struct AutoReplyDiscovery: Equatable, Sendable {
     let hasUnreadEvidence: Bool
     var hasUncapturedCustomerMessages = false
     var verifiedMessageIDs: Set<String> = []
+    var officialEscalation: PDDOfficialEscalation? = nil
 }
 
 enum AutoReplyDeliveryResult: Equatable, Sendable {
@@ -75,6 +76,12 @@ protocol AutoReplyAutomationDriver: AnyObject {
     func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
                                 attempt: PDDReplyThenTransferAttempt, lease: UIOperationLease
     ) async throws -> PDDReplyThenTransferResult
+    func transferOfficialEscalation(_ escalation: PDDOfficialEscalation, excludedRecipients: Set<String>,
+                                    lease: UIOperationLease,
+                                    beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult
+    func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
+                                  lease: UIOperationLease) async throws -> PDDReplyThenTransferResult
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff?
     func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
@@ -122,6 +129,18 @@ protocol AutoReplyAutomationDriver: AnyObject {
 }
 
 extension AutoReplyAutomationDriver {
+    func transferOfficialEscalation(_ escalation: PDDOfficialEscalation, excludedRecipients: Set<String>,
+                                    lease: UIOperationLease,
+                                    beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        .failed("驱动无法转移平台客服协助会话")
+    }
+
+    func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
+                                  lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        .ambiguous("驱动无法核对平台客服协助转移结果")
+    }
+
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
                                   excludedRecipients: Set<String>, lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
@@ -298,6 +317,14 @@ final class AutoReplyScheduler: ObservableObject {
     @Published private(set) var latestResourceSnapshot: RuntimeResourceSnapshot?
     @Published private(set) var lastRuntimeIssue: String?
     @Published private(set) var latestVideoStatus: PDDVideoProgressStatus?
+    private var officialDiscoveryNeedsReviewUntil: Date?
+    var officialEscalationNeedsReview: Bool {
+        (officialDiscoveryNeedsReviewUntil ?? .distantPast) > now()
+            || state.transferTasks.contains { task in
+                task.officialEscalation != nil && task.state == .pending
+                    && (task.verificationRequiredAt != nil || (task.precommitFailures ?? 0) > 0)
+            }
+    }
     @Published private(set) var realDeliveryPausedForPersistence = false
 
     var liveGenerationCount: Int { liveGenerationJobIDs.count }
@@ -903,6 +930,13 @@ final class AutoReplyScheduler: ObservableObject {
                 return
             }
 
+            if let index = nextPendingTransferTaskIndex(officialOnly: true) {
+                consecutiveSendTurns = 0
+                workTurnsSinceDiscovery += 1
+                try await executeTransferTask(at: index)
+                return
+            }
+
             if (!lastTurnWasVerifiedCapture || nextReadyJobIndex() == nil),
                let request = nextVerifiedCaptureRequest() {
                 lastTurnWasVerifiedCapture = true
@@ -1325,7 +1359,9 @@ final class AutoReplyScheduler: ObservableObject {
                     return request.sourceJobID.map { jobIDs.contains($0) } == true
                         || active.contains { $0.uid == request.uid && $0.capture.batch?.endCursor == request.baseCursor }
                 }
-                for index in state.transferTasks.indices where jobIDs.contains(state.transferTasks[index].sourceJobID) && state.transferTasks[index].state == .pending {
+                for index in state.transferTasks.indices where
+                    state.transferTasks[index].sourceJobID.map({ jobIDs.contains($0) }) == true
+                    && state.transferTasks[index].state == .pending {
                     state.transferTasks[index].state = .failed
                 }
                 for index in state.videoHoldingNotices.indices where aliasUIDs.contains(state.videoHoldingNotices[index].uid) {
@@ -1361,6 +1397,20 @@ final class AutoReplyScheduler: ObservableObject {
         try reconcileConversationIdentities()
         if pendingFastDiscoveryAttempts > 0 { pendingFastDiscoveryAttempts -= 1 }
         var changed = false
+        for escalation in discoveries.compactMap(\.officialEscalation) {
+            guard !state.transferTasks.contains(where: {
+                $0.officialEscalation?.identifiesSameNotice(as: escalation) == true
+            }) else { continue }
+            let digest = SHA256.hash(data: Data("\(escalation.account)\n\(escalation.noticeID)".utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            let revision = try AutoReplyRevision(digest: digest, ordinal: 1)
+            state.transferTasks.append(.init(id: UUID(), sourceJobID: nil, uid: escalation.uid,
+                revision: revision, reason: .none, state: .pending, createdAt: now(),
+                officialEscalation: escalation))
+            appendEvent(uid: escalation.uid, kind: "official-escalation-transfer-queued",
+                detail: "notice_id=\(escalation.noticeID); routing=rotation")
+            changed = true
+        }
         for discovery in discoveries
         where discovery.hasUnreadEvidence || discovery.hasUncapturedCustomerMessages {
             if scheduleSupplementCaptureIfActive(uid: discovery.uid) {
@@ -1654,7 +1704,8 @@ final class AutoReplyScheduler: ObservableObject {
             appendEvent(uid: uid, kind: "reply-omitted-customer-absent", detail: "job=\(id) absent_seconds=\(Int(date.timeIntervalSince(state.jobs[index].customerMissingSince ?? date))) sent=false")
         }
         for index in state.transferTasks.indices where state.transferTasks[index].uid == uid && state.transferTasks[index].state == .pending {
-            guard state.transferTasks[index].submission == nil else { continue }
+            guard state.transferTasks[index].submission == nil,
+                  state.transferTasks[index].officialEscalation == nil else { continue }
             state.transferTasks[index].state = .failed
         }
         state.pendingCaptureRequests.removeAll { $0.uid == uid }
@@ -1674,7 +1725,7 @@ final class AutoReplyScheduler: ObservableObject {
         }
     }
 
-    private func nextPendingTransferTaskIndex() -> Int? {
+    private func nextPendingTransferTaskIndex(officialOnly: Bool = false) -> Int? {
         guard deliveryEnabled, !realDeliveryPausedForPersistence else { return nil }
         return state.transferTasks.indices
             .filter { state.transferTasks[$0].state == .pending }
@@ -1684,6 +1735,15 @@ final class AutoReplyScheduler: ObservableObject {
             .filter { !PDDConversationIdentityStore.isSharedVisitorUID(state.transferTasks[$0].uid) }
             .filter { taskIndex in
                 let task = state.transferTasks[taskIndex]
+                if let escalation = task.officialEscalation {
+                    // A second notice in a conversation must wait until the
+                    // first final click has a known outcome.
+                    return task.submission != nil || !state.transferTasks.contains {
+                        $0.id != task.id && $0.officialEscalation?.couldReferToSameConversation(as: escalation) == true
+                            && $0.state == .pending && $0.submission != nil
+                    }
+                }
+                if officialOnly { return false }
                 let source = state.jobs.first { $0.id == task.sourceJobID }
                 // A completed send attempt can still have an uncertain delivery receipt.
                 return source?.state == (task.hostedFailureCode == nil ? .completed : .quarantined)
@@ -1707,7 +1767,7 @@ final class AutoReplyScheduler: ObservableObject {
             try persist(sendCritical: true)
         }
         let result: AutoReplyTransferResult
-        if apiHandoff {
+        if apiHandoff || task.officialEscalation != nil {
             guard let outcome = try await executeReplyThenTransfer(at: index, targets: targets) else { return }
             result = outcome
         } else {
@@ -1817,15 +1877,16 @@ final class AutoReplyScheduler: ObservableObject {
         do {
             if let submission = task.submission {
                 result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
-                    try await driver.verifyReplyThenHandoff(uid: task.uid, expectedCustomerMessageIDs: targets,
+                    if let escalation = task.officialEscalation {
+                        return try await driver.verifyOfficialEscalation(escalation, attempt: submission, lease: lease)
+                    }
+                    return try await driver.verifyReplyThenHandoff(uid: task.uid, expectedCustomerMessageIDs: targets,
                         attempt: submission, lease: lease)
                 }
             } else {
                 appendEvent(uid: task.uid, kind: "transfer-started", detail: "routing=rotation task=\(task.id)")
                 result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
-                    try await driver.transferReplyThenHandoff(uid: task.uid, expectedCustomerMessageIDs: targets,
-                        excludedRecipients: Set([task.rejectedRecipient].compactMap { $0 }), lease: lease
-                    ) { submission in
+                    let checkpoint: (PDDReplyThenTransferAttempt) throws -> Void = { submission in
                         try lease.validate()
                         guard self.state.transferTasks.indices.contains(index),
                               self.state.transferTasks[index].id == task.id,
@@ -1835,17 +1896,20 @@ final class AutoReplyScheduler: ObservableObject {
                         self.state.transferTasks[index].nextAttemptAt = submission.submittedAt.addingTimeInterval(2)
                         try self.persist(sendCritical: true)
                     }
+                    let excluded = Set([task.rejectedRecipient].compactMap { $0 })
+                    if let escalation = task.officialEscalation {
+                        return try await driver.transferOfficialEscalation(escalation, excludedRecipients: excluded,
+                            lease: lease, beforeSubmitting: checkpoint)
+                    }
+                    return try await driver.transferReplyThenHandoff(uid: task.uid, expectedCustomerMessageIDs: targets,
+                        excludedRecipients: excluded, lease: lease, beforeSubmitting: checkpoint)
                 }
             }
         } catch let error as PDDTransferPrecommitError where state.transferTasks[index].submission == nil {
             let failures = (task.precommitFailures ?? 0) + 1
             state.transferTasks[index].precommitFailures = failures
-            guard failures < 3 else { return .failed(error.localizedDescription) }
-            state.transferTasks[index].nextAttemptAt = now().addingTimeInterval(15)
-            appendEvent(uid: task.uid, kind: "transfer-precommit-retry-deferred",
-                detail: "No transfer submitted; retry_in=15s; \(error.localizedDescription)")
-            try persist()
-            return nil
+            guard task.officialEscalation != nil || failures < 3 else { return .failed(error.localizedDescription) }
+            return try deferUnsubmittedTransfer(at: index, detail: error.localizedDescription)
         } catch {
             if state.transferTasks[index].submission != nil {
                 try deferReplyThenTransferVerification(at: index, didCheck: task.submission != nil,
@@ -1853,6 +1917,9 @@ final class AutoReplyScheduler: ObservableObject {
                 return nil
             }
             if error is CancellationError { return nil }
+            if task.officialEscalation != nil {
+                return try deferUnsubmittedTransfer(at: index, detail: error.localizedDescription)
+            }
             return .failed(error.localizedDescription)
         }
 
@@ -1872,10 +1939,21 @@ final class AutoReplyScheduler: ObservableObject {
             try persist(sendCritical: true)
             return nil
         case .ambiguous(let detail), .failed(let detail):
-            guard state.transferTasks[index].submission != nil else { return .failed(detail) }
+            guard state.transferTasks[index].submission != nil else {
+                if task.officialEscalation != nil { return try deferUnsubmittedTransfer(at: index, detail: detail) }
+                return .failed(detail)
+            }
             try deferReplyThenTransferVerification(at: index, didCheck: task.submission != nil, detail: detail)
             return nil
         }
+    }
+
+    private func deferUnsubmittedTransfer(at index: Int, detail: String) throws -> AutoReplyTransferResult? {
+        state.transferTasks[index].nextAttemptAt = now().addingTimeInterval(15)
+        appendEvent(uid: state.transferTasks[index].uid, kind: "transfer-precommit-retry-deferred",
+            detail: "No transfer submitted; retry_in=15s; \(detail)")
+        try persist()
+        return nil
     }
 
     private func deferReplyThenTransferVerification(at index: Int, didCheck: Bool, detail: String) throws {
@@ -3620,6 +3698,9 @@ final class AutoReplyScheduler: ObservableObject {
             state.messageSourceSelectorStatesByUID = selectorStates
         }
         for diagnostic in driver.takeConversationDiagnostics() {
+            if diagnostic.kind == "official-escalation-needs-review" {
+                officialDiscoveryNeedsReviewUntil = now().addingTimeInterval(16)
+            }
             appendEvent(
                 uid: diagnostic.uid,
                 kind: diagnostic.kind,

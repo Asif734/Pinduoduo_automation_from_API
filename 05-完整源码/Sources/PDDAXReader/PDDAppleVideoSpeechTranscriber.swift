@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Speech
 
@@ -75,7 +76,10 @@ struct PDDAppleVideoSpeechTranscriber: PDDVideoSpeechTranscribing {
     }
 
     func transcribe(_ mediaURL: URL) async -> [PDDVideoTranscriptSegment] {
-        guard await authorizationGranted(),
+        let asset = AVURLAsset(url: mediaURL)
+        // Speech's URL request raises an Objective-C exception for media without audio.
+        guard (try? await asset.loadTracks(withMediaType: .audio))?.isEmpty == false,
+              await authorizationGranted(),
               let recognizer = SFSpeechRecognizer(locale: locale),
               recognizer.isAvailable else { return [] }
         let request = SFSpeechURLRecognitionRequest(url: mediaURL)

@@ -246,6 +246,25 @@ final class PDDLiveAutoReplyDriver: AutoReplyAutomationDriver {
         conversationDriver.discoveryTimeoutHandoff()
     }
 
+    func transferOfficialEscalation(_ escalation: PDDOfficialEscalation, excludedRecipients: Set<String>,
+                                    lease: UIOperationLease,
+                                    beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        guard let transferer else { return .failed("当前驱动未配置转人工执行器") }
+        return try await withLease(lease) {
+            try await transferer.transferOfficialEscalation(escalation, excludedRecipients: excludedRecipients,
+                lease: lease, beforeSubmitting: beforeSubmitting)
+        }
+    }
+
+    func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
+                                  lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        guard let transferer else { return .ambiguous("当前驱动未配置转人工执行器") }
+        return try await withLease(lease) {
+            try await transferer.verifyOfficialEscalation(escalation, attempt: attempt, lease: lease)
+        }
+    }
+
     func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult {
         guard let transferer else { return .failed("当前驱动未配置转人工执行器") }
         return try await withLease(lease) {

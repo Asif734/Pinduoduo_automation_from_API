@@ -29,9 +29,14 @@ protocol PDDConversationOpening: AnyObject {
     ) async throws -> PDDAXSemanticTree
     func openExactForTransferVerification(uid: String, expectedCustomerMessageIDs: Set<String>,
                                           lease: UIOperationLease) async throws -> PDDAXSemanticTree?
+    func openOfficialEscalation(_ escalation: PDDOfficialEscalation) async throws -> PDDAXSemanticTree
 }
 
 extension PDDConversationOpening {
+    func openOfficialEscalation(_ escalation: PDDOfficialEscalation) async throws -> PDDAXSemanticTree {
+        throw PDDTransferPrecommitError(detail: "无法核对平台客服协助会话")
+    }
+
     func recipientVerificationReason(uid: String, expectedCustomerMessageIDs: Set<String>,
                                      in tree: PDDAXSemanticTree) -> String? {
         PDDAXRecipientVerification.reason(uid: uid, expectedAXMessageIDs: expectedCustomerMessageIDs, tree: tree)
@@ -63,6 +68,8 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     private var unreadUIDs = Set<String>()
     private var restoredPendingDiscovery = false
     private var timeoutHandoff: PDDDiscoveryTimeoutHandoff?
+    private var officialEscalations: [PDDOfficialEscalation] = []
+    private var nextOfficialInspection: [String: Date] = [:]
     private var observedAXMessageIDs = Set<String>()
     private var diagnosticRecordedAt: [String: Date] = [:]
     private var handledHandoffsByUID: [String: String] = [:]
@@ -202,13 +209,14 @@ final class PDDAXConversationDriver: PDDConversationOpening {
 
     func discover() async throws -> [AutoReplyDiscovery] {
         timeoutHandoff = nil
+        officialEscalations = []
         let saved = try pendingInboxEntries()
         let live: [AutoReplyDiscovery]
         do { live = try await discoverLive(saved: saved) }
         catch {
-            guard !saved.isEmpty else { throw error }
+            guard !saved.isEmpty || !officialEscalations.isEmpty else { throw error }
             discoveryLog("discovery-live-read-deferred", detail: error.localizedDescription)
-            return saved.map(discoveryFromInbox)
+            live = []
         }
         var result = live
         for entry in saved where !result.contains(where: { $0.uid == entry.uid }) {
@@ -219,7 +227,46 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                 result[index].verifiedMessageIDs = discoveryFromInbox(entry).verifiedMessageIDs
             }
         }
+        for escalation in officialEscalations {
+            result.append(.init(uid: escalation.uid, hasUnreadEvidence: false, officialEscalation: escalation))
+        }
         return result
+    }
+
+    func openOfficialEscalation(_ escalation: PDDOfficialEscalation) async throws -> PDDAXSemanticTree {
+        let tree = try backend.readSemanticTree()
+        if escalation.matches(tree) { return tree }
+        guard PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot) == escalation.account else {
+            throw PDDTransferPrecommitError(detail: "平台客服协助会话所属账号已经变化")
+        }
+        guard !PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else {
+            throw PDDTransferPrecommitError(detail: "其他转移弹窗仍然打开")
+        }
+        let rows = try PDDAXControlSelection.conversationRows(in: tree.nodes).filter { row in
+            if let id = escalation.conversationID { return row.domIdentifier == id }
+            return row.visibleLabel == escalation.nickname
+        }
+        guard rows.count == 1, let row = rows.first else {
+            throw PDDTransferPrecommitError(detail: "原平台客服协助会话不可见或会话行不唯一")
+        }
+        let current = try await readAfterOfficialSelection(row) { escalation.matches($0) }
+        guard escalation.matches(current) else {
+            throw PDDTransferPrecommitError(detail: "原平台客服协助会话或通知尚无法核对")
+        }
+        return current
+    }
+
+    private func readAfterOfficialSelection(
+        _ row: PDDConversationRow<AXElementToken>, matches: (PDDAXSemanticTree) -> Bool
+    ) async throws -> PDDAXSemanticTree {
+        _ = try pressConversationRow(row)
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
+        while true {
+            try Task.checkCancellation()
+            let current = try backend.readSemanticTree()
+            if matches(current) || ContinuousClock.now >= deadline { return current }
+            try await Task.sleep(nanoseconds: 120_000_000)
+        }
     }
 
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { timeoutHandoff }
@@ -298,6 +345,70 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     private func discoverLive(saved: [PDDVerifiedCaptureInbox.Entry]) async throws -> [AutoReplyDiscovery] {
         latestVisibleConversations = nil
         var tree = try backend.readSemanticTree()
+        func officialRows(in tree: PDDAXSemanticTree, rows: [PDDConversationRow<AXElementToken>])
+            -> [PDDConversationRow<AXElementToken>] {
+            rows.filter { row in
+                PDDOfficialEscalation.isSupportTitle(row.visibleLabel)
+                    && discoveryRowTexts(row.rowID, tree: tree).contains {
+                        $0 == "官方" || $0.hasPrefix("消费者求助平台")
+                    }
+            }
+        }
+        var visibleRows = try PDDAXControlSelection.conversationRows(in: tree.nodes)
+        var activeEscalation = PDDOfficialEscalation.verified(in: tree)
+        if let activeEscalation { officialEscalations.append(activeEscalation) }
+        var currentRow = try PDDAXControlSelection.currentConversationRow(in: tree.nodes)
+        var inspectedOfficialRow = false
+        if let row = officialRows(in: tree, rows: visibleRows).first(where: { row in
+            row.rowID != currentRow?.rowID
+                && (nextOfficialInspection[row.domIdentifier ?? row.visibleLabel] ?? .distantPast) <= now()
+        }), !PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) {
+            let key = row.domIdentifier ?? row.visibleLabel
+            nextOfficialInspection[key] = now().addingTimeInterval(15)
+            inspectedOfficialRow = true
+            let priorNoticeIDs = PDDOfficialEscalation.paneNoticeIDs(in: tree)
+            let account = PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot)
+            func match(_ snapshot: PDDAXSemanticTree) -> Bool {
+                guard let candidate = PDDOfficialEscalation.verified(in: snapshot), candidate.account == account,
+                      !priorNoticeIDs.contains(candidate.noticeID) else { return false }
+                if let id = row.domIdentifier { return id == candidate.conversationID }
+                return row.visibleLabel == candidate.nickname
+            }
+            do {
+                tree = try await readAfterOfficialSelection(row, matches: match)
+                activeEscalation = match(tree) ? PDDOfficialEscalation.verified(in: tree) : nil
+                if let verified = activeEscalation {
+                    officialEscalations.append(verified)
+                } else {
+                    flagOfficialReview(locator: .init(domIdentifier: row.domIdentifier, nickname: row.visibleLabel),
+                        detail: "原会话、官方标识或通知未核对")
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                flagOfficialReview(locator: .init(domIdentifier: row.domIdentifier, nickname: row.visibleLabel),
+                    detail: error.localizedDescription)
+                tree = try backend.readSemanticTree()
+                activeEscalation = nil
+            }
+            // Keep ordinary unread discovery moving using freshly read AX
+            // tokens, even when several official rows are waiting.
+            visibleRows = try PDDAXControlSelection.conversationRows(in: tree.nodes)
+            currentRow = try PDDAXControlSelection.currentConversationRow(in: tree.nodes)
+        }
+        let currentLocator = PDDConversationSnapshotLocator.current(in: tree.rootSnapshot)
+        if activeEscalation == nil, let currentLocator,
+           PDDOfficialEscalation.isSupportTitle(currentLocator.nickname),
+           PDDOfficialEscalation.paneContainsNotice(in: tree),
+           !PDDOfficialEscalation.paneNoticeIDs(in: tree).contains(where: {
+               PDDOfficialEscalation.verified(in: tree, matchingNotice: $0) != nil
+           }) {
+            let key = currentLocator.normalizedIdentifier ?? currentLocator.nickname
+            if (nextOfficialInspection[key] ?? .distantPast) <= now() {
+                nextOfficialInspection[key] = now().addingTimeInterval(15)
+                flagOfficialReview(locator: currentLocator, detail: "原会话、官方标识或通知未核对")
+            }
+        }
         recordFirstObservedMessages(in: tree)
         try refreshVisibleConversations(in: tree)
         var tasks = try discoveryStore.load()
@@ -319,8 +430,12 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             discoveryLog("discovery-unread-refresh-deferred", detail: error.localizedDescription)
         }
         var seen = Set<AXElementToken>()
-        let triggered = (transferRows + unreadRows).filter { seen.insert($0.rowID).inserted }
-        let parsed = (try? PDDAXControlSelection.conversationRows(in: tree.nodes)) ?? []
+        var officialRowIDs = Set(officialRows(in: tree, rows: visibleRows).map(\.rowID))
+        if activeEscalation != nil, let currentRow { officialRowIDs.insert(currentRow.rowID) }
+        let triggered = (transferRows + unreadRows).filter {
+            !officialRowIDs.contains($0.rowID) && seen.insert($0.rowID).inserted
+        }
+        let parsed = visibleRows.filter { !officialRowIDs.contains($0.rowID) }
         seen = []
         let rows = (parsed + triggered).filter { seen.insert($0.rowID).inserted }.sorted {
             if $0.frame.minY != $1.frame.minY { return $0.frame.minY < $1.frame.minY }
@@ -543,7 +658,8 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                           hasUncapturedCustomerMessages: recoveredEmoji != nil || hasNewVisibleCustomer(uid: uid, in: tree))]
         }
 
-        if isReadableChatSurface(tree), let row = try PDDAXControlSelection.currentConversationRow(in: tree.nodes) {
+        if isReadableChatSurface(tree), let row = try PDDAXControlSelection.currentConversationRow(in: tree.nodes),
+           !officialRowIDs.contains(row.rowID), activeEscalation == nil, !inspectedOfficialRow {
             guard !customerIDs(in: tree).isEmpty || PDDAXIncomingTransfer.unansweredHandoff(in: tree.rootSnapshot) != nil else {
                 return [] // Merely opening an empty chat is not new work.
             }
@@ -586,6 +702,11 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             return [.init(uid: uid, hasUnreadEvidence: false, hasUncapturedCustomerMessages: fresh)]
         }
         return []
+    }
+
+    private func flagOfficialReview(locator: PDDConversationLocator, detail: String) {
+        conversationDiagnostics.append(.init(uid: PDDConversationKey.make(locator: locator),
+            kind: "official-escalation-needs-review", detail: detail))
     }
 
     func acknowledgeDiscoveryCapture(_ capture: AutoReplyCapture) throws {

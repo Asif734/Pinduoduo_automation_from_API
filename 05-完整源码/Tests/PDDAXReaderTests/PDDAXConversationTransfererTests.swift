@@ -23,6 +23,58 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         XCTAssertEqual(clicker.noReasonAnchors.map(\.minY), [220])
     }
 
+    func testOfficialEscalationTransfersWithHiddenPaneAndNoCustomerMessage() async throws {
+        let nickname = "平台客服协助真***中"
+        let noticeID = "middlePanel_list_1796023029000"
+        let escalation = PDDOfficialEscalation(account: "客服甲", conversationID: "official-chat",
+            nickname: nickname, noticeID: noticeID)
+        func visibleOfficialPane(transfer: Bool) -> PDDAXSemanticTree {
+            let notice = AXNodeSnapshot(role: "AXStaticText", attributes: [
+                ("AXValue", "消费者求助平台，请尽快联系消费者处理问题。"), ("AXDOMIdentifier", noticeID)
+            ])
+            let conversation = AXNodeSnapshot(role: "AXRow", attributes: [
+                ("AXDOMClassList", "[chat-item-box, active]"), ("AXDOMIdentifier", "official-chat")
+            ], children: [
+                .init(role: "AXGroup", attributes: [("AXDOMClassList", "[chat-nickname]")],
+                    children: [.init(role: "AXStaticText", attributes: [("AXValue", nickname)])])
+            ])
+            let pane = AXNodeSnapshot(role: "AXGroup", attributes: [("AXDOMClassList", "[middle-panel]")], children: [
+                .init(role: "AXGroup", attributes: [("AXDOMClassList", "[chatWindowHeader]")], children: [
+                    .init(role: "AXStaticText", attributes: [("AXValue", nickname)]),
+                    .init(role: "AXStaticText", attributes: [("AXValue", "官方")])
+                ]),
+                .init(role: "AXList", attributes: [("AXDOMClassList", "[msg-list]")],
+                      children: [notice] + (transfer ? [handoffNotice(id: "official-transfer-confirmed")] : []))
+            ])
+            return .init(rootSnapshot: .init(role: "AXWebArea", attributes: [("AXTitle", "客服甲")],
+                children: [conversation, pane]), nodes: chatTree().nodes)
+        }
+        let opening = visibleOfficialPane(transfer: false)
+        let dialog = handoffTree(dialog: true, historyVisible: false)
+        let backend = TransferBackendStub(tree: opening)
+        let opener = TransferOpenerStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        var checkpoint: PDDReplyThenTransferAttempt?
+        clicker.onClick = { point in
+            if point.y == 112 { backend.tree = dialog }
+        }
+        backend.onPress = { id in
+            XCTAssertEqual(id.rawValue, 101)
+            XCTAssertEqual(checkpoint?.recipient, "客服乙")
+            backend.tree = visibleOfficialPane(transfer: true)
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: opener,
+            clicker: clicker, sleep: { _ in })
+        let result = try await transferer.transferOfficialEscalation(escalation, excludedRecipients: [],
+            lease: UIOperationLeaseRegistry().acquire(uid: escalation.uid)) {
+            checkpoint = $0
+        }
+        XCTAssertEqual(result, .confirmed(agentLabel: "客服乙"))
+        XCTAssertEqual(checkpoint?.baselineTailMessageID, noticeID)
+        XCTAssertEqual(clicker.clickedPoints.map(\.y), [112, 232])
+        XCTAssertEqual(backend.pressedIDs.map(\.rawValue), [101])
+    }
+
     func testReplyHandoffCheckpointsBeforeAReasonThatSubmitsDirectly() async throws {
         let opening = handoffTree()
         let backend = TransferBackendStub(tree: opening)
@@ -540,6 +592,10 @@ private final class TransferBackendStub: PDDAXBackend {
 
 @MainActor
 private final class TransferOpenerStub: PDDConversationOpening {
+    func openOfficialEscalation(_ escalation: PDDOfficialEscalation) async throws -> PDDAXSemanticTree {
+        tree
+    }
+
     var tree: PDDAXSemanticTree
     private(set) var openedUIDs: [String] = []
     init(tree: PDDAXSemanticTree) { self.tree = tree }

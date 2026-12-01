@@ -55,6 +55,7 @@ protocol AutoReplyRunning: AnyObject {
     var latestResourceSnapshot: RuntimeResourceSnapshot? { get }
     var lastRuntimeIssue: String? { get }
     var latestVideoStatus: PDDVideoProgressStatus? { get }
+    var officialEscalationNeedsReview: Bool { get }
     func setDeliveryEnabled(_ enabled: Bool)
     func canDeleteJob(_ id: UUID) -> Bool
     func deleteJob(_ id: UUID) throws
@@ -71,6 +72,7 @@ extension AutoReplyRunning {
     func deleteJob(_ id: UUID) throws { throw AutoReplyJobDeletionError.unavailable }
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws {}
     var latestVideoStatus: PDDVideoProgressStatus? { nil }
+    var officialEscalationNeedsReview: Bool { false }
 }
 
 @MainActor
@@ -89,6 +91,7 @@ final class AutoReplyViewModel: ObservableObject {
     @Published private(set) var latestResourceSnapshot: RuntimeResourceSnapshot?
     @Published private(set) var lastRuntimeIssue: String?
     @Published private(set) var latestVideoStatus: PDDVideoProgressStatus?
+    @Published private(set) var officialEscalationNeedsReview = false
     @Published private(set) var compatibilityReport: PDDCompatibilityReport?
     @Published private(set) var logActionMessage: String?
     @Published private(set) var isManagingLogs = false
@@ -522,6 +525,7 @@ final class AutoReplyViewModel: ObservableObject {
         latestResourceSnapshot = runtime.latestResourceSnapshot
         lastRuntimeIssue = runtime.lastRuntimeIssue
         latestVideoStatus = runtime.latestVideoStatus
+        officialEscalationNeedsReview = runtime.officialEscalationNeedsReview
     }
 
     private struct LiveRuntimeAssembly: Sendable {

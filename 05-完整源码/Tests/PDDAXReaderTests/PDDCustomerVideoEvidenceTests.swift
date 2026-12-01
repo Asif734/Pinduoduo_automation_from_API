@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import PDDAXReader
 
@@ -26,14 +27,14 @@ final class PDDCustomerVideoEvidenceTests: XCTestCase {
         let extracted = await extractor.count
         let transcribed = await transcriber.count
         XCTAssertEqual(extracted, 1)
-        XCTAssertEqual(transcribed, 1)
+        XCTAssertEqual(transcribed, 0)
         try Data("damaged".utf8).write(to: first.frames[0].localURL)
         _ = try await preparer().prepare(download: receipt("evening"))
         let regenerated = await extractor.count
         XCTAssertEqual(regenerated, 2)
     }
 
-    func testNoAudioEvidenceKeepsRepeatedFramesAndWritesOrderedManifest() async throws {
+    func testNoAudioEvidenceKeepsRepeatedFramesAndSavesNullTranscript() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("pdd-video-evidence-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -49,9 +50,10 @@ final class PDDCustomerVideoEvidenceTests: XCTestCase {
             key: PDDVideoTransferKey(uid: "PDD-one", messageID: "v1"),
             fileURL: video, summary: summary
         )
+        let transcriber = CountingTranscriber()
         let preparer = PDDCustomerVideoEvidencePreparer(
             rootURL: root.appendingPathComponent("evidence"),
-            transcriber: TranscriptStub(),
+            transcriber: transcriber,
             frameExtractor: RepeatedFrameExtractorStub()
         )
 
@@ -60,11 +62,48 @@ final class PDDCustomerVideoEvidenceTests: XCTestCase {
         XCTAssertEqual(attachment.frames.map(\.timestampSeconds), [1, 7])
         XCTAssertEqual(attachment.frames.count, 2, "visually repeated frames must not be deduplicated")
         XCTAssertNil(attachment.audioLocalURL)
-        XCTAssertEqual(attachment.transcriptSegments.map(\.text), ["先", "后"])
+        let transcribed = await transcriber.count
+        XCTAssertEqual(transcribed, 0)
+        XCTAssertNil(attachment.transcript)
+        XCTAssertTrue(attachment.transcriptSegments.isEmpty)
         let manifestData = try Data(contentsOf: XCTUnwrap(attachment.manifestLocalURL))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
+        XCTAssertTrue(json["transcriptText"] is NSNull)
         let manifest = try JSONDecoder().decode(PDDCustomerVideoEvidenceManifest.self, from: manifestData)
         XCTAssertEqual(manifest.frames.map(\.timestampSeconds), [1, 7])
-        XCTAssertEqual(manifest.transcript.map(\.startSeconds), [1, 5])
+        XCTAssertTrue(manifest.transcript.isEmpty)
+    }
+
+    func testAudioTrackProducesOrderedTranscriptEvenWithoutCodecMetadata() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let media = root.appendingPathComponent("sample.wav")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
+        buffer.frameLength = buffer.frameCapacity
+        buffer.floatChannelData?[0].update(repeating: 0, count: Int(buffer.frameLength))
+        do {
+            let audio = try AVAudioFile(forWriting: media, settings: format.settings)
+            try audio.write(from: buffer)
+        }
+        let download = PDDDownloadedCustomerVideo(
+            uid: "customer", messageID: "v1", key: .init(uid: "customer", messageID: "v1"),
+            fileURL: media, summary: .init(byteCount: 32_000, sha256: "audio-track", durationSeconds: 8,
+                width: 720, height: 1280, videoCodec: "H.264", audioCodec: nil)
+        )
+        let preparer = PDDCustomerVideoEvidencePreparer(
+            rootURL: root.appendingPathComponent("evidence"), transcriber: TranscriptStub(),
+            frameExtractor: RepeatedFrameExtractorStub()
+        )
+
+        let attachment = try await preparer.prepare(download: download)
+
+        XCTAssertEqual(attachment.transcriptSegments.map(\.text), ["先", "后"])
+        XCTAssertEqual(attachment.transcript, "1.00–2.00秒：先；5.00–6.00秒：后")
+        let manifestData = try Data(contentsOf: XCTUnwrap(attachment.manifestLocalURL))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
+        XCTAssertEqual(json["transcriptText"] as? String, attachment.transcript)
     }
 
     func testTranscriptionFallsBackToVideoWhenAudioWasNotSaved() {

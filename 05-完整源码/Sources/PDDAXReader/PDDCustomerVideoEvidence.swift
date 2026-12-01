@@ -31,6 +31,25 @@ struct PDDCustomerVideoEvidenceManifest: Codable, Equatable, Sendable {
     let frames: [PDDCustomerVideoFrameManifest]
     let audioFileName: String?
     let transcript: [PDDVideoTranscriptSegment]
+    let transcriptText: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, messageHash, durationSeconds, width, height
+        case frames, audioFileName, transcript, transcriptText
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(messageHash, forKey: .messageHash)
+        try container.encode(durationSeconds, forKey: .durationSeconds)
+        try container.encode(width, forKey: .width)
+        try container.encode(height, forKey: .height)
+        try container.encode(frames, forKey: .frames)
+        try container.encodeIfPresent(audioFileName, forKey: .audioFileName)
+        try container.encode(transcript, forKey: .transcript)
+        try container.encode(transcriptText, forKey: .transcriptText)
+    }
 }
 
 protocol PDDVideoSpeechTranscribing: Sendable {
@@ -47,7 +66,6 @@ protocol PDDCustomerVideoEvidencePreparing: Sendable {
 
 private struct PDDCustomerVideoAudioExporter: Sendable {
     func export(from asset: AVURLAsset, to outputURL: URL) async throws -> Bool {
-        guard !(try await asset.loadTracks(withMediaType: .audio)).isEmpty else { return false }
         guard let exporter = AVAssetExportSession(
             asset: asset, presetName: AVAssetExportPresetAppleM4A
         ) else { return false }
@@ -120,14 +138,23 @@ struct PDDCustomerVideoEvidencePreparer: PDDCustomerVideoEvidencePreparing {
 
             let asset = AVURLAsset(url: download.fileURL)
             let audioName = "audio.m4a"
-            let audioSaved = (try? await PDDCustomerVideoAudioExporter().export(
-                from: asset, to: staging.appendingPathComponent(audioName)
-            )) == true
-            let transcript = await transcriber.transcribe(Self.transcriptionInputURL(
-                stagingURL: staging,
-                audioFileName: audioSaved ? audioName : nil,
-                fallbackVideoURL: download.fileURL
-            )).sorted { lhs, rhs in lhs.startSeconds < rhs.startSeconds }
+            var audioSaved = false
+            var transcript: [PDDVideoTranscriptSegment] = []
+            if (try? await asset.loadTracks(withMediaType: .audio))?.isEmpty == false {
+                audioSaved = (try? await PDDCustomerVideoAudioExporter().export(
+                    from: asset, to: staging.appendingPathComponent(audioName)
+                )) == true
+                let inputURL = Self.transcriptionInputURL(
+                    stagingURL: staging,
+                    audioFileName: audioSaved ? audioName : nil,
+                    fallbackVideoURL: download.fileURL
+                )
+                transcript = await transcriber.transcribe(inputURL)
+                    .sorted { $0.startSeconds < $1.startSeconds }
+            }
+            let transcriptText = transcript.isEmpty ? nil : transcript.map {
+                String(format: "%.2f–%.2f秒：%@", $0.startSeconds, $0.startSeconds + $0.durationSeconds, $0.text)
+            }.joined(separator: "；")
             let manifest = PDDCustomerVideoEvidenceManifest(
                 schemaVersion: 2,
                 messageHash: download.key.messageHash,
@@ -136,7 +163,8 @@ struct PDDCustomerVideoEvidencePreparer: PDDCustomerVideoEvidencePreparing {
                 height: download.summary.height,
                 frames: frames,
                 audioFileName: audioSaved ? audioName : nil,
-                transcript: transcript
+                transcript: transcript,
+                transcriptText: transcriptText
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -155,9 +183,6 @@ struct PDDCustomerVideoEvidencePreparer: PDDCustomerVideoEvidencePreparing {
                     localURL: final.appendingPathComponent($0.fileName)
                 )
             }
-            let transcriptText = transcript.map {
-                String(format: "%.2f–%.2f秒：%@", $0.startSeconds, $0.startSeconds + $0.durationSeconds, $0.text)
-            }.joined(separator: "；")
             let attachment = AutoReplyVideoAttachment(
                 messageID: download.messageID,
                 localURL: download.fileURL,
@@ -169,7 +194,7 @@ struct PDDCustomerVideoEvidencePreparer: PDDCustomerVideoEvidencePreparing {
                 videoCodec: download.summary.videoCodec,
                 audioCodec: download.summary.audioCodec,
                 frames: finalFrames,
-                transcript: transcriptText.isEmpty ? nil : transcriptText,
+                transcript: transcriptText,
                 transcriptSegments: transcript,
                 diagnostic: transcript.isEmpty ? "没有可靠语音转写" : nil,
                 audioLocalURL: audioSaved ? final.appendingPathComponent(audioName) : nil,

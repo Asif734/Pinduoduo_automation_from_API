@@ -373,7 +373,7 @@ struct PDDReplyThenTransferAttempt: Codable, Equatable, Sendable {
 
 struct AutoReplyTransferTask: Codable, Equatable, Sendable, Identifiable {
     let id: UUID
-    let sourceJobID: UUID
+    let sourceJobID: UUID?
     let uid: String
     let revision: AutoReplyRevision
     let reason: CodexTransferReason
@@ -387,6 +387,7 @@ struct AutoReplyTransferTask: Codable, Equatable, Sendable, Identifiable {
     var verificationRequiredAt: Date? = nil
     var precommitFailures: Int? = nil
     var rejectedRecipient: String? = nil
+    var officialEscalation: PDDOfficialEscalation? = nil
 }
 
 struct AutoReplyEvent: Codable, Equatable, Sendable, Identifiable {

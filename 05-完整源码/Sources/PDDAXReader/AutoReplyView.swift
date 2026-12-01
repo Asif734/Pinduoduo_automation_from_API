@@ -112,6 +112,11 @@ struct AutoReplyView: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.blue)
             }
+            if model.officialEscalationNeedsReview {
+                Text(BilingualText.lines("平台客服协助转接待核对", "Official support transfer needs review"))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
 
             GroupBox(BilingualText.lines("运行环境与健康状态", "Environment and health")) {
                 VStack(alignment: .leading, spacing: 4) {

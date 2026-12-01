@@ -620,6 +620,95 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertTrue(f.generator.targetIDs.isEmpty)
     }
 
+    func testOfficialEscalationSurvivesRestartAndDoesNotSubmitTwice() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = SchedulerTestClock(Date(timeIntervalSince1970: 100))
+        let store = AutoReplyStore(rootDirectory: root)
+        let escalation = PDDOfficialEscalation(account: "客服甲", conversationID: nil,
+            nickname: "平台客服协助真***中", noticeID: "middlePanel_list_1796023029000")
+        let discovery = AutoReplyDiscovery(uid: escalation.uid, hasUnreadEvidence: false,
+            officialEscalation: escalation)
+        let generator = ControlledReplyGenerator(delayNanoseconds: 0)
+
+        let initialDriver = ControlledAutoReplyDriver(capturesByUID: [:])
+        initialDriver.discoveries = [discovery, discovery]
+        let initial = try AutoReplyScheduler(driver: initialDriver, generator: generator, store: store,
+            configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 }, now: { clock.value })
+        initial.setDeliveryEnabled(false)
+        initial.start()
+        for _ in 0..<8 { await initial.tick() }
+        XCTAssertEqual(try store.load().transferTasks.count, 1)
+        XCTAssertEqual(initialDriver.officialTransferAttempts, [])
+        initial.stop()
+
+        let activeDriver = ControlledAutoReplyDriver(capturesByUID: [:])
+        activeDriver.replyThenTransferSubmission = .init(recipient: "客服乙", recipientIndex: 1,
+            priorNotices: [:], submittedAt: clock.value)
+        let active = try AutoReplyScheduler(driver: activeDriver, generator: generator, store: store,
+            configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 }, now: { clock.value })
+        active.start()
+        for _ in 0..<8 { await active.tick() }
+        XCTAssertEqual(activeDriver.officialTransferAttempts, [escalation])
+        XCTAssertNotNil(try store.load().transferTasks.first?.submission)
+        active.stop()
+
+        let restoredDriver = ControlledAutoReplyDriver(capturesByUID: [:])
+        let later = PDDOfficialEscalation(account: escalation.account, conversationID: nil,
+            nickname: escalation.nickname, noticeID: "middlePanel_list_1796023029001")
+        restoredDriver.discoveries = [discovery, .init(uid: later.uid, hasUnreadEvidence: false,
+            officialEscalation: later)]
+        let restored = try AutoReplyScheduler(driver: restoredDriver, generator: generator, store: store,
+            configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 }, now: { clock.value })
+        restored.start()
+        defer { restored.stop() }
+        for offset in [2.0, 5.0, 10.0] {
+            clock.value = Date(timeIntervalSince1970: 100 + offset)
+            for _ in 0..<8 { await restored.tick() }
+        }
+        let records = try store.load().transferTasks
+        XCTAssertEqual(records.count, 2)
+        XCTAssertNotNil(records.first?.verificationRequiredAt)
+        XCTAssertEqual(restoredDriver.verifiedOfficialAttempts, [escalation, escalation, escalation])
+        XCTAssertTrue(restoredDriver.officialTransferAttempts.isEmpty)
+        XCTAssertTrue(restored.jobs.isEmpty)
+        XCTAssertTrue(generator.targetIDs.isEmpty)
+    }
+
+    func testOfficialEscalationTransfersNewNoticeAfterPriorConfirmation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = SchedulerTestClock(Date(timeIntervalSince1970: 100))
+        let store = AutoReplyStore(rootDirectory: root)
+        let driver = ControlledAutoReplyDriver(capturesByUID: [:])
+        driver.replyThenTransferSubmission = .init(recipient: "客服乙", recipientIndex: 1,
+            priorNotices: [:], submittedAt: clock.value)
+        driver.officialTransferResult = .confirmed(agentLabel: "客服乙")
+        let generator = ControlledReplyGenerator(delayNanoseconds: 0)
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: generator, store: store,
+            configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 }, now: { clock.value })
+        let first = PDDOfficialEscalation(account: "客服甲", conversationID: "official-1",
+            nickname: "平台客服协助真***中", noticeID: "middlePanel_list_1796023029000")
+        let second = PDDOfficialEscalation(account: first.account, conversationID: first.conversationID,
+            nickname: first.nickname, noticeID: "middlePanel_list_1796023029001")
+        func discovery(_ escalation: PDDOfficialEscalation) -> AutoReplyDiscovery {
+            .init(uid: escalation.uid, hasUnreadEvidence: false, officialEscalation: escalation)
+        }
+        scheduler.start()
+        defer { scheduler.stop() }
+
+        driver.discoveries = [discovery(first)]
+        for _ in 0..<8 { await scheduler.tick() }
+        driver.discoveries = [discovery(first), discovery(second)]
+        clock.value = clock.value.addingTimeInterval(5)
+        scheduler.requestAXRefresh()
+        for _ in 0..<12 { await scheduler.tick() }
+
+        XCTAssertEqual(driver.officialTransferAttempts, [first, second])
+        XCTAssertEqual(try store.load().transferTasks.map(\.state), [.completed, .completed])
+        XCTAssertTrue(generator.targetIDs.isEmpty)
+    }
+
     func testAbsentCustomerReplyExpiresAtTenMinutesWithoutBeingMarkedSent() async throws {
         let f = try CustomerAbsenceFixture()
         defer { f.scheduler.stop(); f.clean() }
@@ -4026,6 +4115,28 @@ private func makeVideoCapture(
 
 @MainActor
 final class ControlledAutoReplyDriver: AutoReplyAutomationDriver {
+    var officialTransferAttempts: [PDDOfficialEscalation] = []
+    var verifiedOfficialAttempts: [PDDOfficialEscalation] = []
+    var officialTransferResult: PDDReplyThenTransferResult = .ambiguous("no notice yet")
+
+    func transferOfficialEscalation(_ escalation: PDDOfficialEscalation, excludedRecipients: Set<String>,
+                                    lease: UIOperationLease,
+                                    beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        try lease.validate()
+        officialTransferAttempts.append(escalation)
+        let submission = try XCTUnwrap(replyThenTransferSubmission)
+        try beforeSubmitting(submission)
+        return officialTransferResult
+    }
+
+    func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
+                                  lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        try lease.validate()
+        verifiedOfficialAttempts.append(escalation)
+        return .ambiguous("no notice yet")
+    }
+
     var timeoutDiscoveryCandidate: PDDDiscoveryTimeoutHandoff?
     private(set) var timeoutDiscoveryTransfers: [PDDDiscoveryTimeoutHandoff] = []
 
