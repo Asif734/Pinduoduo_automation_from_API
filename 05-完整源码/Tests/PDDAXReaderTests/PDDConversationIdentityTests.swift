@@ -285,9 +285,10 @@ final class PDDConversationIdentityTests: XCTestCase {
         let alias = PDDConversationKey.make(locator: .init(nickname: "A**"))
         let old = message("old-pending", "hello")
         let context = message("context-only", "older context without a receipt")
-        let answered = message("answered", "already answered")
-        let newest = message("new", "hello today")
-        let history = [old, context, answered, newest]
+        let answered = message("middlePanel_list_1796177395748", "already answered")
+        let backfill = message("middlePanel_list_1796095253329", "late history")
+        let newest = message("middlePanel_list_1796177432546", "hello today")
+        let history = [old, context, answered, backfill, newest]
         let timeline = try AutoReplyTimeline.make(messages: history)
         let cursor = try XCTUnwrap(timeline.prefixCursor(at: 3))
         func capture(_ uid: String, _ messages: [PDDChatMessage]) throws -> AutoReplyCapture {

@@ -56,6 +56,7 @@ protocol AutoReplyRunning: AnyObject {
     var lastRuntimeIssue: String? { get }
     var latestVideoStatus: PDDVideoProgressStatus? { get }
     var officialEscalationNeedsReview: Bool { get }
+    var captureTimeoutNeedsReview: Bool { get }
     func setDeliveryEnabled(_ enabled: Bool)
     func canDeleteJob(_ id: UUID) -> Bool
     func deleteJob(_ id: UUID) throws
@@ -73,6 +74,7 @@ extension AutoReplyRunning {
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws {}
     var latestVideoStatus: PDDVideoProgressStatus? { nil }
     var officialEscalationNeedsReview: Bool { false }
+    var captureTimeoutNeedsReview: Bool { false }
 }
 
 @MainActor
@@ -92,6 +94,7 @@ final class AutoReplyViewModel: ObservableObject {
     @Published private(set) var lastRuntimeIssue: String?
     @Published private(set) var latestVideoStatus: PDDVideoProgressStatus?
     @Published private(set) var officialEscalationNeedsReview = false
+    @Published private(set) var captureTimeoutNeedsReview = false
     @Published private(set) var compatibilityReport: PDDCompatibilityReport?
     @Published private(set) var logActionMessage: String?
     @Published private(set) var isManagingLogs = false
@@ -526,6 +529,7 @@ final class AutoReplyViewModel: ObservableObject {
         lastRuntimeIssue = runtime.lastRuntimeIssue
         latestVideoStatus = runtime.latestVideoStatus
         officialEscalationNeedsReview = runtime.officialEscalationNeedsReview
+        captureTimeoutNeedsReview = runtime.captureTimeoutNeedsReview
     }
 
     private struct LiveRuntimeAssembly: Sendable {
@@ -593,7 +597,9 @@ final class AutoReplyViewModel: ObservableObject {
             videoPreviewOpener: PDDAXVideoPreviewOpener(backend: backend, logRoot: root)
         )
         let sender = PDDAXReplySender(backend: backend, opener: conversation, logRoot: root,
-            observeSnapshot: { uid, snapshot in try conversation.observeSendSnapshot(uid: uid, root: snapshot) })
+            observeSnapshot: { uid, snapshot, targetIDs in
+                try conversation.observeSendSnapshot(uid: uid, root: snapshot, expectedCustomerMessageIDs: targetIDs)
+            })
         let transferer = PDDAXConversationTransferer(
             backend: backend, opener: conversation, clicker: CGEventPDDTransferClicker(), logRoot: root
         )

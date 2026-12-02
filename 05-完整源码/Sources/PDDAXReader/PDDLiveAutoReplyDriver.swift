@@ -8,8 +8,10 @@ protocol PDDLiveConversationDriving: AnyObject {
     func visibleConversationsSnapshot() -> [PDDConversationLocator]?
     func discover() async throws -> [AutoReplyDiscovery]
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff?
-    func beginDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws
-    func verifyDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff, in tree: PDDAXSemanticTree) throws
+    var captureTimeoutNeedsReview: Bool { get }
+    func openDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, afterSubmission: Bool) async throws -> PDDAXSemanticTree
+    func matchesDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, in tree: PDDAXSemanticTree,
+                                 afterSubmission: Bool) -> Bool
     func finishDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws
     func verifiedTextCaptureUIDs(after cursors: [String: AutoReplyCursor]) -> Set<String>
     func verifiedCapturePriorities(after cursors: [String: AutoReplyCursor]) -> [String: Date]
@@ -43,12 +45,12 @@ protocol PDDLiveConversationDriving: AnyObject {
 extension PDDLiveConversationDriving {
     func acknowledgeDiscoveryCapture(_ capture: AutoReplyCapture) throws {}
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { nil }
-    func beginDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws {
+    var captureTimeoutNeedsReview: Bool { false }
+    func openDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, afterSubmission: Bool) async throws -> PDDAXSemanticTree {
         throw PDDTransferPrecommitError(detail: "驱动无法核对捕获超时会话")
     }
-    func verifyDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff, in tree: PDDAXSemanticTree) throws {
-        throw PDDTransferPrecommitError(detail: "驱动无法核对捕获超时会话")
-    }
+    func matchesDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, in tree: PDDAXSemanticTree,
+                                 afterSubmission: Bool) -> Bool { false }
     func finishDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws {}
     func acknowledgeOmittedDiscovery(uid: String, messageIDs: Set<String>) throws {}
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws {}
@@ -265,19 +267,38 @@ final class PDDLiveAutoReplyDriver: AutoReplyAutomationDriver {
         }
     }
 
-    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult {
+    var captureTimeoutNeedsReview: Bool { conversationDriver.captureTimeoutNeedsReview }
+
+    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, excludedRecipients: Set<String>,
+                                  lease: UIOperationLease, beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
         guard let transferer else { return .failed("当前驱动未配置转人工执行器") }
         return try await withLease(lease) {
-            let result = try await transferer.transferDiscoveryTimeout(uid: candidate.uid, lease: lease) { tree in
-                try self.conversationDriver.verifyDiscoveryTimeoutHandoff(candidate, in: tree)
-            } beforeInvokingTransfer: {
-                try self.conversationDriver.beginDiscoveryTimeoutHandoff(candidate)
-            }
-            if case .transferred = result {
-                try conversationDriver.finishDiscoveryTimeoutHandoff(candidate)
-            }
-            return result
+            try await transferer.transferDiscoveryTimeout(uid: candidate.uid, excludedRecipients: excludedRecipients,
+                lease: lease, open: {
+                    try await self.conversationDriver.openDiscoveryTimeout(candidate, afterSubmission: false)
+                }, matches: {
+                    self.conversationDriver.matchesDiscoveryTimeout(candidate, in: $0, afterSubmission: false)
+                }, confirmationMatches: {
+                    self.conversationDriver.matchesDiscoveryTimeout(candidate, in: $0, afterSubmission: true)
+                }, beforeSubmitting: beforeSubmitting)
         }
+    }
+
+    func verifyDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, attempt: PDDReplyThenTransferAttempt,
+                                lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        guard let transferer else { return .ambiguous("当前驱动未配置转人工执行器") }
+        return try await withLease(lease) {
+            try await transferer.verifyDiscoveryTimeout(uid: candidate.uid, attempt: attempt, lease: lease, open: {
+                try await self.conversationDriver.openDiscoveryTimeout(candidate, afterSubmission: true)
+            }, matches: {
+                self.conversationDriver.matchesDiscoveryTimeout(candidate, in: $0, afterSubmission: true)
+            })
+        }
+    }
+
+    func finishDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff) throws {
+        try conversationDriver.finishDiscoveryTimeoutHandoff(candidate)
     }
 
     func discover(lease: UIOperationLease) async throws -> [AutoReplyDiscovery] {

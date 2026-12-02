@@ -37,6 +37,12 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
         var record = try PinduoduoV2RequestBuilder(rootDirectory: rootDirectory, now: now)
             .freeze(localJobID: jobID, capture: capture)
         guard record.phase != .expired else { throw PinduoduoV2ClientError.expired }
+        let mediaBindingCode = PinduoduoV2GenerationOutboxRecord.invalidMediaBindingCode
+        if record.hostedJobID == nil, record.lastErrorCode == mediaBindingCode || record.hasInvalidMediaBindings {
+            record.markInvalidMediaBindings()
+            try store.save(record)
+            throw PinduoduoV2ClientError.invalidRequest("\(mediaBindingCode): frozen media request requires review")
+        }
         try validateFrozenFiles(record.files)
         let deadline = now().addingTimeInterval(overallWait)
 
@@ -68,7 +74,12 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
                         try PinduoduoV2HistoryLedger(rootDirectory: rootDirectory, customerUID: record.customerUid)
                             .markAccepted(messages: record.messageFingerprints, media: record.mediaFingerprints)
                     }
-                } catch let error as PinduoduoV2ClientError where error.retryable {
+                } catch let error as PinduoduoV2ClientError {
+                    if case .http(400, let code, _, _) = error, code == mediaBindingCode {
+                        record.markInvalidMediaBindings()
+                        try store.save(record)
+                    }
+                    guard error.retryable else { throw error }
                     attempt += 1
                     try await backoff(attempt: attempt, minimum: error.retryAfter)
                 }

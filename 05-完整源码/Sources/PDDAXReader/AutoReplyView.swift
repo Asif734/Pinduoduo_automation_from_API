@@ -117,6 +117,11 @@ struct AutoReplyView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
+            if model.captureTimeoutNeedsReview {
+                Text(BilingualText.lines("捕获超时转接待核对", "Capture timeout transfer needs review"))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
 
             GroupBox(BilingualText.lines("运行环境与健康状态", "Environment and health")) {
                 VStack(alignment: .leading, spacing: 4) {

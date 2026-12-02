@@ -11,6 +11,7 @@ struct PinduoduoV2FrozenFile: Codable, Equatable, Sendable {
 }
 
 struct PinduoduoV2GenerationOutboxRecord: Codable, Equatable, Sendable {
+    static let invalidMediaBindingCode = "PDD_INVALID_MEDIA_BINDING"
     enum Phase: String, Codable, Sendable {
         case frozen
         case accepted
@@ -34,6 +35,29 @@ struct PinduoduoV2GenerationOutboxRecord: Codable, Equatable, Sendable {
     var pollURL: String?
     var result: PinduoduoV2GenerationReceipt?
     var lastErrorCode: String?
+
+    var hasInvalidMediaBindings: Bool {
+        guard let request = try? JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: requestJSON) else { return false }
+        return !request.hasValidUploadBindings(fileIDs: files.map(\.mediaID))
+    }
+
+    mutating func markInvalidMediaBindings() {
+        phase = .failed
+        lastErrorCode = Self.invalidMediaBindingCode
+    }
+}
+
+private extension PinduoduoV2ReplyRequest {
+    func hasValidUploadBindings(fileIDs: [String]) -> Bool {
+        let bindings = Dictionary(grouping: messages.flatMap { message in
+            message.mediaIds.map { (mediaID: $0, messageID: message.id) }
+        }, by: \.mediaID)
+        let uploadIDs = media.map(\.id)
+        return uploadIDs == fileIDs && Set(uploadIDs).count == uploadIDs.count
+            && Set(bindings.keys) == Set(uploadIDs)
+            && media.allSatisfy { bindings[$0.id]?.map(\.messageID) == [$0.messageId] }
+            && Set(referencedMediaIds ?? []).isDisjoint(with: uploadIDs)
+    }
 }
 
 final class PinduoduoV2GenerationOutboxStore: @unchecked Sendable {
@@ -386,14 +410,29 @@ struct PinduoduoV2RequestBuilder: Sendable {
             throw PinduoduoV2ClientError.invalidRequest("Target videos and speech exceed the 100-message request limit")
         }
         let videosWithFrames = Set(capture.videoAttachments.filter { !$0.frames.isEmpty }.map(\.messageID))
+        let imagesWithFiles = Set(capture.imageAttachments.map(\.messageID))
+        var newestCustomerMarker: UInt64 = 0
+        var backfilledContext = Set<String>()
+        for message in capture.fullHistory {
+            guard let marker = PDDChatParser.nativeMessageMilliseconds(message.id) else { continue }
+            if marker < newestCustomerMarker { backfilledContext.insert(message.id) }
+            if message.sender == .customer { newestCustomerMarker = max(newestCustomerMarker, marker) }
+        }
+        backfilledContext.formUnion(AutoReplyTimeline.imageCaptionIDs(attachedTo: backfilledContext,
+            in: AutoReplyTimeline.customerEvents(from: capture.fullHistory)))
         let eligible = transportHistory.filter { message in
             if message.sender == .service,
                synchronized.suppressedDeliveredServiceIDs.contains(message.id) { return false }
             if requiredIDs.contains(message.id) { return true }
+            // These rows were loaded behind a newer verified turn. If the
+            // hosted service already has them, resending them can conflict.
+            if backfilledContext.contains(message.id) { return false }
             // The first hosted copy fixes the video's frame IDs. Leave a
             // pending video out of context until its frames can travel with it.
             if message.sender == .customer, message.kind == .video,
                !videosWithFrames.contains(message.id) { return false }
+            if message.sender == .customer, message.kind == .image,
+               !imagesWithFiles.contains(message.id) { return false }
             guard synchronized.messages[message.id] == nil else { return false }
             // AX reads can capture an older visible row for the first time.
             // Use its native timestamp for context expiry when available.
@@ -424,8 +463,11 @@ struct PinduoduoV2RequestBuilder: Sendable {
         var mediaIDsByMessage: [String: [String]] = [:]
         var mediaFingerprints: [String: String] = [:]
 
-        for image in capture.imageAttachments where selectedIDs.contains(image.messageID) {
+        for image in capture.imageAttachments {
             let mediaID = Self.stableID(prefix: "image", material: "\(image.messageID)|\(image.sha256)")
+            guard selectedIDs.contains(image.messageID)
+                || (synchronized.messages[image.messageID] != nil && synchronized.media[mediaID] != nil
+                    && historyByID[image.messageID]?.sender == .customer) else { continue }
             let fingerprint = "\(image.messageID)|image|\(image.sha256)|\(image.mimeType.lowercased())"
             try appendMedia(
                 id: mediaID, messageID: image.messageID, kind: .image, label: "customer image",
@@ -487,6 +529,9 @@ struct PinduoduoV2RequestBuilder: Sendable {
             media: manifest,
             replyInstructions: ""
         )
+        guard request.hasValidUploadBindings(fileIDs: files.map(\.mediaID)) else {
+            throw PinduoduoV2ClientError.invalidRequest("Every uploaded visual requires one file and one owning message")
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let requestJSON = try encoder.encode(request)
@@ -540,8 +585,7 @@ struct PinduoduoV2RequestBuilder: Sendable {
             guard old == fingerprint else {
                 throw PinduoduoV2ClientError.invalidRequest("Media ID \(id) changed after synchronization")
             }
-            references.append(id)
-            idsByMessage[messageID, default: []].append(id)
+            if !references.contains(id) { references.append(id) }
             return
         }
         let mime = declaredMIME.lowercased() == "image/jpg" ? "image/jpeg" : declaredMIME.lowercased()

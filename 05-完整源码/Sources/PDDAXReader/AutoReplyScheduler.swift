@@ -83,7 +83,13 @@ protocol AutoReplyAutomationDriver: AnyObject {
     func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
                                   lease: UIOperationLease) async throws -> PDDReplyThenTransferResult
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff?
-    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult
+    var captureTimeoutNeedsReview: Bool { get }
+    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, excludedRecipients: Set<String>,
+                                  lease: UIOperationLease, beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult
+    func verifyDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, attempt: PDDReplyThenTransferAttempt,
+                                lease: UIOperationLease) async throws -> PDDReplyThenTransferResult
+    func finishDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff) throws
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult
     func discover(lease: UIOperationLease) async throws -> [AutoReplyDiscovery]
@@ -158,9 +164,17 @@ extension AutoReplyAutomationDriver {
     }
 
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { nil }
-    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult {
+    var captureTimeoutNeedsReview: Bool { false }
+    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, excludedRecipients: Set<String>,
+                                  lease: UIOperationLease, beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
         .failed("驱动未配置捕获超时转接")
     }
+    func verifyDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, attempt: PDDReplyThenTransferAttempt,
+                                lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        .ambiguous("驱动未配置捕获超时转接核对")
+    }
+    func finishDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff) throws {}
 
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult {
@@ -325,6 +339,11 @@ final class AutoReplyScheduler: ObservableObject {
                     && (task.verificationRequiredAt != nil || (task.precommitFailures ?? 0) > 0)
             }
     }
+    var captureTimeoutNeedsReview: Bool {
+        driver.captureTimeoutNeedsReview || state.transferTasks.contains {
+            $0.discoveryTimeout != nil && $0.state == .pending && $0.verificationRequiredAt != nil
+        }
+    }
     @Published private(set) var realDeliveryPausedForPersistence = false
 
     var liveGenerationCount: Int { liveGenerationJobIDs.count }
@@ -454,10 +473,25 @@ final class AutoReplyScheduler: ObservableObject {
             state.answeredCursors[latestJob.uid] = batch.endCursor
         }
         let hostedOutbox = PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory)
-        for index in state.jobs.indices where state.jobs[index].state == .queued && state.jobs[index].lastError == nil {
-            let queued = state.jobs[index]
-            if let record = try? hostedOutbox.load(queued.id), record.phase == .recoveryRequired,
-               record.customerUid == queued.uid, record.hostedJobID != nil {
+        let mediaBindingCode = PinduoduoV2GenerationOutboxRecord.invalidMediaBindingCode
+        for index in state.jobs.indices where [.queued, .quarantined].contains(state.jobs[index].state) {
+            let job = state.jobs[index]
+            guard var record = try? hostedOutbox.load(job.id), record.customerUid == job.uid,
+                  record.localJobID == job.id else { continue }
+            if record.hostedJobID == nil, record.phase == .frozen, record.hasInvalidMediaBindings {
+                record.markInvalidMediaBindings()
+                try hostedOutbox.save(record)
+            }
+            if record.phase == .failed, record.lastErrorCode == mediaBindingCode {
+                if job.state != .quarantined || job.lastError?.contains(mediaBindingCode) != true {
+                    state.jobs[index].state = .quarantined
+                    state.jobs[index].deliveryOutcome = .notSent
+                    state.jobs[index].nextAttemptAt = nil
+                    state.jobs[index].lastError = "\(mediaBindingCode) · 原始请求图片绑定无效，已保留等待人工核对"
+                    migratedBlockingState = true
+                }
+            } else if job.state == .queued, job.lastError == nil,
+                      record.phase == .recoveryRequired, record.hostedJobID != nil {
                 state.jobs[index].lastError = PinduoduoV2ClientError.recoveryPending.errorDescription
                 migratedBlockingState = true
             }
@@ -930,7 +964,7 @@ final class AutoReplyScheduler: ObservableObject {
                 return
             }
 
-            if let index = nextPendingTransferTaskIndex(officialOnly: true) {
+            if let index = nextPendingTransferTaskIndex(discoveryOnly: true) {
                 consecutiveSendTurns = 0
                 workTurnsSinceDiscovery += 1
                 try await executeTransferTask(at: index)
@@ -1389,6 +1423,7 @@ final class AutoReplyScheduler: ObservableObject {
     }
 
     private func performDiscovery() async throws {
+        try releaseConfirmedTimeoutTriggers()
         lastDiscoveryAt = now()
         let discoveries = try await performUI(stage: "discover", uid: "discovery") {
             driver, lease in
@@ -1466,12 +1501,25 @@ final class AutoReplyScheduler: ObservableObject {
             syncJobs()
             try persist()
         }
-        try await transferUncapturedDiscoveryIfEligible()
+        try queueDiscoveryTimeoutIfEligible()
     }
 
-    private func transferUncapturedDiscoveryIfEligible() async throws {
+    private func queueDiscoveryTimeoutIfEligible() throws {
         guard isRunning, deliveryEnabled, !realDeliveryPausedForPersistence,
               let candidate = driver.discoveryTimeoutHandoff() else { return }
+        if let index = state.transferTasks.firstIndex(where: { $0.discoveryTimeout?.isSameTrigger(as: candidate) == true }) {
+            let existing = state.transferTasks[index]
+            guard existing.uid == candidate.uid, existing.state == .pending, existing.submission == nil,
+                  existing.verificationRequiredAt != nil, candidate.evidence != existing.discoveryTimeout?.evidence
+            else { return }
+            state.transferTasks[index].discoveryTimeout = candidate
+            state.transferTasks[index].verificationRequiredAt = nil
+            state.transferTasks[index].precommitFailures = nil
+            state.transferTasks[index].nextAttemptAt = now()
+            appendEvent(uid: candidate.uid, kind: "discovery-timeout-transfer-reopened", detail: "task=\(candidate.taskID); fresh evidence")
+            try persist()
+            return
+        }
         let uid = candidate.uid
         guard !hasActiveJob(uid: uid), !identityRecoveryBlockedUIDs.contains(uid),
               !state.transferTasks.contains(where: { $0.uid == uid && $0.state == .pending }),
@@ -1480,23 +1528,32 @@ final class AutoReplyScheduler: ObservableObject {
               driver.verifiedCapturePriorities(after: [uid: answeredCursor(uid)])[uid] == nil
         else { return }
 
-        appendEvent(uid: uid, kind: "discovery-timeout-transfer-started", detail: "task=\(candidate.taskID); routing=rotation")
-        do {
-            let result = try await performUI(stage: "transfer", uid: uid) { driver, lease in
-                try await driver.transferDiscoveryTimeout(candidate, lease: lease)
-            }
-            switch result {
-            case .transferred(let agentLabel):
-                state.pendingCaptureRequests.removeAll { $0.uid == uid }
-                ordinaryCaptureAuthorizations.remove(uid)
-                appendEvent(uid: uid, kind: "discovery-timeout-transfer-completed", detail: agentLabel)
-            case .failed(let detail):
-                appendEvent(uid: uid, kind: "discovery-timeout-transfer-failed", detail: detail)
-            }
-        } catch {
-            appendEvent(uid: uid, kind: "discovery-timeout-transfer-deferred", detail: error.localizedDescription)
-        }
+        let material = "\(candidate.taskID)|\(candidate.signalKey ?? "")|\(candidate.signalSignature ?? "")|\(candidate.signalRevision ?? 0)"
+        let digest = SHA256.hash(data: Data(material.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        state.transferTasks.append(.init(id: UUID(), sourceJobID: nil, uid: uid,
+            revision: try AutoReplyRevision(digest: digest, ordinal: 1), reason: .none,
+            state: .pending, createdAt: now(), discoveryTimeout: candidate))
+        appendEvent(uid: uid, kind: "discovery-timeout-transfer-queued", detail: "task=\(candidate.taskID); routing=rotation")
         try persist()
+    }
+
+    private func releaseConfirmedTimeoutTriggers() throws {
+        var changed = false
+        for index in state.transferTasks.indices where state.transferTasks[index].state == .completed
+            && state.transferTasks[index].submission != nil
+            && state.transferTasks[index].discoveryTimeoutReleased != true {
+            guard let candidate = state.transferTasks[index].discoveryTimeout else { continue }
+            do {
+                try driver.finishDiscoveryTimeout(candidate)
+                state.transferTasks[index].discoveryTimeoutReleased = true
+                changed = true
+            } catch {
+                appendEvent(uid: candidate.uid, kind: "discovery-timeout-release-deferred",
+                    detail: "task=\(candidate.taskID); \(error.localizedDescription)")
+            }
+        }
+        if changed { try persist() }
     }
 
     private func verifiedSubmissionPrefix(uid: String) -> Set<String> {
@@ -1705,7 +1762,8 @@ final class AutoReplyScheduler: ObservableObject {
         }
         for index in state.transferTasks.indices where state.transferTasks[index].uid == uid && state.transferTasks[index].state == .pending {
             guard state.transferTasks[index].submission == nil,
-                  state.transferTasks[index].officialEscalation == nil else { continue }
+                  state.transferTasks[index].officialEscalation == nil,
+                  state.transferTasks[index].discoveryTimeout == nil else { continue }
             state.transferTasks[index].state = .failed
         }
         state.pendingCaptureRequests.removeAll { $0.uid == uid }
@@ -1725,7 +1783,7 @@ final class AutoReplyScheduler: ObservableObject {
         }
     }
 
-    private func nextPendingTransferTaskIndex(officialOnly: Bool = false) -> Int? {
+    private func nextPendingTransferTaskIndex(discoveryOnly: Bool = false) -> Int? {
         guard deliveryEnabled, !realDeliveryPausedForPersistence else { return nil }
         return state.transferTasks.indices
             .filter { state.transferTasks[$0].state == .pending }
@@ -1735,6 +1793,12 @@ final class AutoReplyScheduler: ObservableObject {
             .filter { !PDDConversationIdentityStore.isSharedVisitorUID(state.transferTasks[$0].uid) }
             .filter { taskIndex in
                 let task = state.transferTasks[taskIndex]
+                if task.discoveryTimeout != nil {
+                    if task.submission != nil { return true }
+                    return !state.transferTasks.contains {
+                        $0.id != task.id && $0.uid == task.uid && $0.state == .pending && $0.submission != nil
+                    }
+                }
                 if let escalation = task.officialEscalation {
                     // A second notice in a conversation must wait until the
                     // first final click has a known outcome.
@@ -1743,7 +1807,7 @@ final class AutoReplyScheduler: ObservableObject {
                             && $0.state == .pending && $0.submission != nil
                     }
                 }
-                if officialOnly { return false }
+                if discoveryOnly { return false }
                 let source = state.jobs.first { $0.id == task.sourceJobID }
                 // A completed send attempt can still have an uncertain delivery receipt.
                 return source?.state == (task.hostedFailureCode == nil ? .completed : .quarantined)
@@ -1767,7 +1831,7 @@ final class AutoReplyScheduler: ObservableObject {
             try persist(sendCritical: true)
         }
         let result: AutoReplyTransferResult
-        if apiHandoff || task.officialEscalation != nil {
+        if apiHandoff || task.officialEscalation != nil || task.discoveryTimeout != nil {
             guard let outcome = try await executeReplyThenTransfer(at: index, targets: targets) else { return }
             result = outcome
         } else {
@@ -1806,6 +1870,14 @@ final class AutoReplyScheduler: ObservableObject {
         state.transferTasks[index].nextAttemptAt = nil
         switch result {
         case .transferred(let agentLabel):
+            if let candidate = task.discoveryTimeout {
+                state.transferTasks[index].state = .completed
+                appendEvent(uid: task.uid, kind: "discovery-timeout-transfer-completed",
+                    detail: "task=\(candidate.taskID); recipient=\(agentLabel)")
+                try persist(sendCritical: true)
+                try releaseConfirmedTimeoutTriggers()
+                return
+            }
             // Close all work already observed for this customer. Returning to this
             // profile cannot revive an old pending generation or handoff request.
             let closedIDs = Set(state.jobs.filter { $0.uid == task.uid }
@@ -1877,6 +1949,9 @@ final class AutoReplyScheduler: ObservableObject {
         do {
             if let submission = task.submission {
                 result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
+                    if let candidate = task.discoveryTimeout {
+                        return try await driver.verifyDiscoveryTimeout(candidate, attempt: submission, lease: lease)
+                    }
                     if let escalation = task.officialEscalation {
                         return try await driver.verifyOfficialEscalation(escalation, attempt: submission, lease: lease)
                     }
@@ -1884,7 +1959,8 @@ final class AutoReplyScheduler: ObservableObject {
                         attempt: submission, lease: lease)
                 }
             } else {
-                appendEvent(uid: task.uid, kind: "transfer-started", detail: "routing=rotation task=\(task.id)")
+                appendEvent(uid: task.uid, kind: task.discoveryTimeout == nil ? "transfer-started" : "discovery-timeout-transfer-started",
+                    detail: "routing=rotation task=\(task.id)")
                 result = try await performUI(stage: "transfer", uid: task.uid) { driver, lease in
                     let checkpoint: (PDDReplyThenTransferAttempt) throws -> Void = { submission in
                         try lease.validate()
@@ -1897,6 +1973,10 @@ final class AutoReplyScheduler: ObservableObject {
                         try self.persist(sendCritical: true)
                     }
                     let excluded = Set([task.rejectedRecipient].compactMap { $0 })
+                    if let candidate = task.discoveryTimeout {
+                        return try await driver.transferDiscoveryTimeout(candidate, excludedRecipients: excluded,
+                            lease: lease, beforeSubmitting: checkpoint)
+                    }
                     if let escalation = task.officialEscalation {
                         return try await driver.transferOfficialEscalation(escalation, excludedRecipients: excluded,
                             lease: lease, beforeSubmitting: checkpoint)
@@ -1905,7 +1985,13 @@ final class AutoReplyScheduler: ObservableObject {
                         excludedRecipients: excluded, lease: lease, beforeSubmitting: checkpoint)
                 }
             }
-        } catch let error as PDDTransferPrecommitError where state.transferTasks[index].submission == nil {
+        } catch is PDDDiscoveryTimeoutAlreadyResolved where task.discoveryTimeout != nil && task.submission == nil {
+            state.transferTasks[index].state = .completed
+            state.transferTasks[index].nextAttemptAt = nil
+            appendEvent(uid: task.uid, kind: "discovery-timeout-transfer-no-work", detail: "task=\(task.id); trigger retired")
+            try persist()
+            return nil
+        } catch let error as PDDTransferPrecommitError where state.transferTasks[index].submission == nil && task.discoveryTimeout == nil {
             let failures = (task.precommitFailures ?? 0) + 1
             state.transferTasks[index].precommitFailures = failures
             guard task.officialEscalation != nil || failures < 3 else { return .failed(error.localizedDescription) }
@@ -1917,6 +2003,9 @@ final class AutoReplyScheduler: ObservableObject {
                 return nil
             }
             if error is CancellationError { return nil }
+            if task.discoveryTimeout != nil {
+                return try deferDiscoveryTimeoutTransfer(at: index, detail: error.localizedDescription)
+            }
             if task.officialEscalation != nil {
                 return try deferUnsubmittedTransfer(at: index, detail: error.localizedDescription)
             }
@@ -1940,12 +2029,25 @@ final class AutoReplyScheduler: ObservableObject {
             return nil
         case .ambiguous(let detail), .failed(let detail):
             guard state.transferTasks[index].submission != nil else {
+                if task.discoveryTimeout != nil { return try deferDiscoveryTimeoutTransfer(at: index, detail: detail) }
                 if task.officialEscalation != nil { return try deferUnsubmittedTransfer(at: index, detail: detail) }
                 return .failed(detail)
             }
             try deferReplyThenTransferVerification(at: index, didCheck: task.submission != nil, detail: detail)
             return nil
         }
+    }
+
+    private func deferDiscoveryTimeoutTransfer(at index: Int, detail: String) throws -> AutoReplyTransferResult? {
+        let failures = (state.transferTasks[index].precommitFailures ?? 0) + 1
+        state.transferTasks[index].precommitFailures = failures
+        if failures < 3 { return try deferUnsubmittedTransfer(at: index, detail: detail) }
+        state.transferTasks[index].verificationRequiredAt = now()
+        state.transferTasks[index].nextAttemptAt = nil
+        appendEvent(uid: state.transferTasks[index].uid, kind: "discovery-timeout-needs-review",
+            detail: "task=\(state.transferTasks[index].id); precommit attempts=\(failures); \(detail)")
+        try persist()
+        return nil
     }
 
     private func deferUnsubmittedTransfer(at index: Int, detail: String) throws -> AutoReplyTransferResult? {
@@ -2515,6 +2617,7 @@ final class AutoReplyScheduler: ObservableObject {
         let verified = driver.verifiedCapturePriorities(after: cursors)
         let selected = candidates.compactMap { index -> (index: Int, date: Date)? in
             let request = state.pendingCaptureRequests[index]
+            if request.stagedCapture != nil { return (index, request.stagedCaptureAt ?? .distantPast) }
             return (request.stagedCaptureAt ?? verified[request.uid]).map { (index, $0) }
         }.min { $0.date == $1.date ? $0.index < $1.index : $0.date < $1.date }
         guard let selected else { return nil }
@@ -2574,7 +2677,17 @@ final class AutoReplyScheduler: ObservableObject {
             ? answeredCursor(uid) : request.baseCursor
 
         if let staged = request.stagedCapture {
-            try await captureNextMedia(request: request, capture: staged, startingCursor: startingCursor)
+            var request = request
+            let capture: AutoReplyCapture
+            do { capture = try recheckStagedReplyTargets(staged, request: &request) }
+            catch {
+                request.nextAttemptAt = now().addingTimeInterval(30)
+                state.pendingCaptureRequests.append(request)
+                appendEvent(uid: uid, kind: "staged-reply-target-check-deferred", detail: error.localizedDescription)
+                try persist()
+                throw error
+            }
+            try await captureNextMedia(request: request, capture: capture, startingCursor: startingCursor)
             return
         }
 
@@ -2592,6 +2705,7 @@ final class AutoReplyScheduler: ObservableObject {
                     pending.stagedCapture = saved
                     pending.stagedCaptureAt = request.stagedCaptureAt ?? now()
                     pending.remainingMediaMessageIDs = media
+                    pending.replyTargetsVerified = true
                     pending.failureCount = nil
                     pending.nextAttemptAt = nil
                     state.pendingCaptureRequests.append(pending)
@@ -2630,6 +2744,38 @@ final class AutoReplyScheduler: ObservableObject {
         let ids = (capture.batch?.customerMessageIDs ?? []).sorted().joined(separator: ",")
         let delay = verifiedAt.map { "; verified_wait_ms=\(max(0, Int(now().timeIntervalSince($0) * 1_000)))" } ?? ""
         appendEvent(uid: capture.uid, kind: "customer-messages-captured", detail: "message_ids=\(ids)\(delay)")
+    }
+
+    private func recheckStagedReplyTargets(_ capture: AutoReplyCapture, request: inout AutoReplyCaptureRequest) throws
+        -> AutoReplyCapture {
+        guard request.replyTargetsVerified != true, request.kind != .videoRecovery,
+              let batch = capture.batch, batch.incomingHandoffKey == nil else { return capture }
+        let timeline = try AutoReplyTimeline.make(messages: capture.fullHistory)
+        let older = timeline.lateHistoryIDs(in: batch.customerMessageIDs, after: batch.startCursor)
+        guard !older.isEmpty else {
+            request.replyTargetsVerified = true
+            return capture
+        }
+        let inbox = PDDVerifiedCaptureInbox(root: store.rootDirectory)
+        let entry = try inbox.load(uid: request.uid, includingAcknowledged: true)
+        var protected = entry?.verifiedUnreadMessageIDs ?? []
+        if let card = entry?.firstVerifiedProductCardID { protected.insert(card) }
+        let skipped = protected.isEmpty ? older
+            : timeline.lateHistoryIDs(in: batch.customerMessageIDs, after: batch.startCursor, preserving: protected)
+        guard !skipped.isEmpty else {
+            request.replyTargetsVerified = true
+            return capture
+        }
+        let filtered = captureByReplacingBatch(capture, with: try batch.excluding(skipped))
+        let unclaimed = skipped.subtracting(coveredMessageIDs(uid: request.uid))
+        try CustomerMessageReceipts(root: store.rootDirectory)
+            .closeUnsubmitted(uid: request.uid, messageIDs: unclaimed, reason: "late-history-context-only", at: now())
+        request.replyTargetsVerified = true
+        request.stagedCapture = filtered
+        request.remainingMediaMessageIDs?.removeAll { skipped.contains($0) }
+        appendEvent(uid: request.uid, kind: "capture-late-history-context-only",
+            detail: "restored=true message_ids=\(skipped.sorted().joined(separator: ","))")
+        return filtered
     }
 
     private func acknowledgeCapture(_ capture: AutoReplyCapture) {
@@ -3402,16 +3548,18 @@ final class AutoReplyScheduler: ObservableObject {
             guard let data = try? encoder.encode(event) else { return nil }
             return String(data: data, encoding: .utf8)
         }.joined(separator: "\n")
-        let retainedIDs = Set(retained.map(\.messageID))
+        return captureByReplacingBatch(capture, with: FrozenCustomerBatch(
+            startCursor: batch.startCursor, endCursor: batch.endCursor,
+            events: retained, targetCustomerJSONL: jsonl
+        ))
+    }
+
+    private func captureByReplacingBatch(_ capture: AutoReplyCapture, with batch: FrozenCustomerBatch?) -> AutoReplyCapture {
+        let retainedIDs = batch?.customerMessageIDs ?? []
         return AutoReplyCapture(
             uid: capture.uid,
             fullHistory: capture.fullHistory,
-            batch: FrozenCustomerBatch(
-                startCursor: batch.startCursor,
-                endCursor: batch.endCursor,
-                events: retained,
-                targetCustomerJSONL: jsonl
-            ),
+            batch: batch,
             customerCursor: capture.customerCursor,
             unexpectedServiceMessageIDs: capture.unexpectedServiceMessageIDs,
             knowledgeEvidence: capture.knowledgeEvidence,
@@ -3424,7 +3572,8 @@ final class AutoReplyScheduler: ObservableObject {
             },
             pendingVideoMessageIDs: capture.pendingVideoMessageIDs.filter {
                 retainedIDs.contains($0)
-            }
+            },
+            pendingReplyDrafts: capture.pendingReplyDrafts
         )
     }
 
@@ -3449,6 +3598,7 @@ final class AutoReplyScheduler: ObservableObject {
         }
         let source = state.jobs[sourceIndex]
         let incomingIDs = incoming.events.map(\.messageID)
+        let targetIDs = incoming.customerMessageIDs
         let candidateIndices = state.jobs.indices.filter { index in
             let candidate = state.jobs[index]
             return candidate.id != source.id
@@ -3470,7 +3620,8 @@ final class AutoReplyScheduler: ObservableObject {
             let promotedCursor = state.jobs[index].capture.customerCursor
             guard promotedCursor.count < capture.customerCursor.count,
                   timeline.validatesPrefix(promotedCursor),
-                  let deltaBatch = try timeline.freeze(after: promotedCursor) else { continue }
+                  let delta = try timeline.freeze(after: promotedCursor),
+                  let deltaBatch = try delta.excluding(delta.customerMessageIDs.subtracting(targetIDs)) else { continue }
             let deltaIDs = Set(deltaBatch.events.map(\.messageID))
             let deltaCapture = AutoReplyCapture(
                 uid: capture.uid,

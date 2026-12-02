@@ -3,6 +3,171 @@ import XCTest
 
 @MainActor
 final class PDDDiscoveryRecoveryTests: XCTestCase {
+    func testLateHistoryStaysContextWhileFollowupReachesHostedRequestWithoutOpeningMedia() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = InvestigationPDD()
+        let clock = InvestigationClock()
+        let (driver, uid, _) = try setup(root, backend: backend, clock: clock)
+        let inbox = PDDVerifiedCaptureInbox(root: root)
+        let locator = PDDConversationLocator(nickname: "A***")
+        let snapshot = investigationTree(activeA: true, ids: ["oldA"]).rootSnapshot
+        let date = Date()
+        let oldImage = PDDChatMessage(id: "middlePanel_list_1796095253329", sender: .customer,
+            content: "[图片]", displayTime: nil, kind: .image, capturedAt: date)
+        let caption = PDDChatMessage(id: PDDChatParser.imageCaptionID(imageID: oldImage.id, caption: "old caption"),
+            sender: .customer, content: "old caption", displayTime: nil, kind: .text, capturedAt: date)
+        let oldText = investigationMessage("1796095241955")
+        let first = investigationMessage("1796177395748")
+        let followup = investigationMessage("1796177432546")
+        let start = try AutoReplyTimeline.make(messages: [investigationMessage("oldA")]).cursor
+        let receipts = CustomerMessageReceipts(root: root)
+
+        try inbox.stage(uid: uid, locator: locator, messages: [first], snapshot: snapshot, unread: true, at: date)
+        let initialResult = try await driver.captureVerifiedInbox(uid: uid, after: start)
+        let initial = try XCTUnwrap(initialResult)
+        XCTAssertEqual(initial.batch?.customerMessageIDs, [first.id])
+        try receipts.capture(initial)
+        try driver.acknowledgeDiscoveryCapture(initial)
+
+        try inbox.stage(uid: uid, locator: locator, messages: [oldText, oldImage, caption, first],
+            snapshot: snapshot, unread: false, at: date)
+        XCTAssertTrue(driver.verifiedCapturePriorities(after: [uid: initial.customerCursor]).isEmpty)
+        let backfillResult = try await driver.captureVerifiedInbox(uid: uid, after: initial.customerCursor)
+        let backfill = try XCTUnwrap(backfillResult)
+        XCTAssertNil(backfill.batch, "Late history must not become a follow-up while the first reply is generating")
+        try receipts.capture(backfill)
+        try driver.acknowledgeDiscoveryCapture(backfill)
+
+        try inbox.stage(uid: uid, locator: locator, messages: [oldText, oldImage, caption, first, followup],
+            snapshot: snapshot, unread: true, at: date)
+        backend.failReads = true
+        XCTAssertEqual(driver.verifiedTextCaptureUIDs(after: [uid: initial.customerCursor]), [uid])
+        let capture = try await driver.capture(uid: uid, after: initial.customerCursor)
+        XCTAssertEqual(capture.batch?.customerMessageIDs, [followup.id])
+        XCTAssertTrue(capture.fullHistory.contains { $0.id == oldImage.id })
+        XCTAssertTrue(capture.imageAttachments.isEmpty)
+        try receipts.capture(capture)
+        XCTAssertEqual(try receipts.receipts(uid: uid)[oldImage.id]?.requiresSubmission, false)
+        XCTAssertEqual(try receipts.receipts(uid: uid)[oldText.id]?.requiresSubmission, false)
+        XCTAssertEqual(try receipts.receipts(uid: uid)[caption.id]?.requiresSubmission, false)
+        let record = try PinduoduoV2RequestBuilder(rootDirectory: root)
+            .freeze(localJobID: UUID(), capture: capture)
+        let payload = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: record.requestJSON)
+        XCTAssertEqual(payload.targetMessageIds, [followup.id])
+        XCTAssertTrue(Set(payload.messages.map(\.id)).isDisjoint(with: [oldImage.id, oldText.id, caption.id]))
+        XCTAssertTrue(payload.messages.allSatisfy { $0.mediaIds.isEmpty })
+        XCTAssertTrue(record.files.isEmpty)
+    }
+
+    func testVerifiedOlderUnreadStillGeneratesAfterANewerCursor() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = InvestigationPDD()
+        let (driver, uid, _) = try setup(root, backend: backend, clock: InvestigationClock())
+        let history = [investigationMessage("oldA"), investigationMessage("1796177395748")]
+        _ = try PerUserChatStore(rootDirectory: root).mergeAXFirst(uid: uid, messages: history)
+        let olderUnread = investigationMessage("1796095253329")
+        try PDDVerifiedCaptureInbox(root: root).stage(uid: uid, locator: .init(nickname: "A***"),
+            messages: [olderUnread, history[1]], snapshot: investigationTree(activeA: true, ids: ["oldA"]).rootSnapshot,
+            unread: true, at: Date(), verifiedUnreadMessageID: olderUnread.id)
+        let cursor = try AutoReplyTimeline.make(messages: history).cursor
+        let capture = try await driver.captureVerifiedInbox(uid: uid, after: cursor)
+        XCTAssertEqual(capture?.batch?.customerMessageIDs, [olderUnread.id])
+    }
+
+    func testSendSnapshotPreservesNewCustomerTextAndOnlyObservesLateHistory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (driver, uid, _) = try setup(root, backend: InvestigationPDD(), clock: InvestigationClock())
+        let earlierHistory = "1796095253329"
+        let inFlightTarget = "1796177395748"
+        let newText = "1796177432546"
+        let prefix = [investigationMessage(inFlightTarget)]
+        _ = try PerUserChatStore(rootDirectory: root).mergeAXFirst(uid: uid, messages: prefix)
+        try driver.observeSendSnapshot(uid: uid,
+            root: investigationTree(activeA: true, ids: [earlierHistory, inFlightTarget, newText]).rootSnapshot,
+            expectedCustomerMessageIDs: [prefix[0].id])
+        let receipts = try CustomerMessageReceipts(root: root).receipts(uid: uid)
+        XCTAssertEqual(receipts["middlePanel_list_\(earlierHistory)"]?.requiresSubmission, false)
+        XCTAssertEqual(receipts["middlePanel_list_\(newText)"]?.requiresSubmission, true)
+    }
+
+    func testAnchoredPaneRecoversWhenSavedNicknameIsStale() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = InvestigationPDD()
+        backend.unreadB = false
+        backend.aHydrated = true
+        let (driver, a, b) = try setup(root, backend: backend, clock: InvestigationClock())
+        driver.restoreConversationLocators([a: .init(nickname: "B***"), b: .init(nickname: "B***")])
+
+        let discoveries = try await driver.discover()
+
+        XCTAssertEqual(discoveries.first?.uid, a)
+        let entry = try PDDVerifiedCaptureInbox(root: root).load(uid: a)
+        XCTAssertEqual(entry?.messages.map(\.id), ["middlePanel_list_oldA", "middlePanel_list_newA"])
+        XCTAssertEqual(driver.conversationLocatorsSnapshot()?[a]?.nickname, "A***")
+    }
+
+    func testPreviousPaneAnchorsStayBlockedAcrossDiscoveryRetries() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = InvestigationPDD()
+        backend.unreadB = false
+        backend.aHydrated = true
+        backend.showPreviousPane = true
+        backend.hideActiveBeforeSelection = true
+        let clock = InvestigationClock()
+        let (driver, a, b) = try setup(root, backend: backend, clock: clock)
+        driver.restoreConversationLocators([a: .init(nickname: "A***"), b: .init(nickname: "A***")])
+
+        let first = try await driver.discover()
+        XCTAssertTrue(first.isEmpty)
+        clock.date += 3
+        let retried = try await driver.discover()
+        XCTAssertTrue(retried.isEmpty)
+        XCTAssertNil(try PDDVerifiedCaptureInbox(root: root).load(uid: b))
+        XCTAssertNil(try PDDPendingDiscoveryStore(root: root).load().first?.resolvedUID)
+
+        backend.showPreviousPane = false
+        clock.date += 6
+        let recovered = try await driver.discover()
+        XCTAssertEqual(recovered.first?.uid, a)
+    }
+
+    func testTimeoutFindsOriginalChatAfterMissingRowAndLegacyCheckpoint() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = InvestigationClock()
+        let backend = InvestigationPDD()
+        backend.unreadB = false
+        backend.hideAContent = true
+        backend.stableRows = true
+        let (driver, _, _) = try setup(root, backend: backend, clock: clock)
+        _ = try await driver.discover()
+        let store = PDDPendingDiscoveryStore(root: root)
+        var tasks = try store.load()
+        tasks[0].timeoutHandoffCheckedAt = clock.date.addingTimeInterval(60)
+        tasks[0].nextAttemptAt = .distantFuture
+        try store.save(tasks)
+        backend.hideARow = true
+        clock.date += 60
+        _ = try await driver.discover()
+        XCTAssertNil(driver.discoveryTimeoutHandoff())
+        backend.hideARow = false
+        clock.date += 15
+        _ = try await driver.discover()
+        XCTAssertEqual(driver.discoveryTimeoutHandoff()?.taskID, tasks[0].id)
+        let handoff = try XCTUnwrap(driver.discoveryTimeoutHandoff())
+        var newer = try store.load()
+        newer[0].signalRevision = (newer[0].signalRevision ?? 0) + 1
+        try store.save(newer)
+        XCTAssertFalse(driver.matchesDiscoveryTimeout(handoff, in: try backend.readSemanticTree(), afterSubmission: false))
+        try driver.finishDiscoveryTimeoutHandoff(handoff)
+        XCTAssertEqual(try store.load().first?.signalRevision, newer[0].signalRevision)
+    }
+
     func testDiscoveryReacquiresRowAfterTransientPressFailure() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -760,13 +925,13 @@ final class PDDDiscoveryRecoveryTests: XCTestCase {
             _ = try await driver.discover()
             let handoff = try XCTUnwrap(driver.discoveryTimeoutHandoff(), preview)
             XCTAssertEqual(handoff.uid, a)
-            XCTAssertNoThrow(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+            XCTAssertTrue(driver.matchesDiscoveryTimeout(handoff, in: try backend.readSemanticTree(), afterSubmission: false))
             backend.currentA = false
-            XCTAssertThrowsError(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+            XCTAssertFalse(driver.matchesDiscoveryTimeout(handoff, in: try backend.readSemanticTree(), afterSubmission: false))
             backend.currentA = true
             backend.emptyATailID = nil
             backend.partialA = "newA"
-            XCTAssertThrowsError(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+            XCTAssertFalse(driver.matchesDiscoveryTimeout(handoff, in: try backend.readSemanticTree(), afterSubmission: false))
         }
     }
 
@@ -788,16 +953,21 @@ final class PDDDiscoveryRecoveryTests: XCTestCase {
         _ = try await driver.discover()
         let handoff = try XCTUnwrap(driver.discoveryTimeoutHandoff())
         XCTAssertTrue(backend.currentA)
-        XCTAssertNoThrow(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+        XCTAssertTrue(driver.matchesDiscoveryTimeout(handoff, in: try backend.readSemanticTree(), afterSubmission: false))
 
         backend.currentA = false
-        XCTAssertThrowsError(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+        XCTAssertFalse(driver.matchesDiscoveryTimeout(handoff, in: try backend.readSemanticTree(), afterSubmission: false))
         backend.currentA = true
         backend.hideAContent = false
-        XCTAssertThrowsError(try driver.verifyDiscoveryTimeoutHandoff(handoff, in: backend.readSemanticTree()))
+        XCTAssertFalse(driver.matchesDiscoveryTimeout(handoff, in: try backend.readSemanticTree(), afterSubmission: false))
         backend.hideAContent = true
-        try driver.beginDiscoveryTimeoutHandoff(handoff)
-        XCTAssertThrowsError(try driver.beginDiscoveryTimeoutHandoff(handoff))
+        let store = PDDPendingDiscoveryStore(root: root)
+        var pending = try store.load()
+        pending[0].timeoutHandoffAttemptedAt = clock.date
+        try store.save(pending)
+        _ = try await driver.discover()
+        XCTAssertNil(driver.discoveryTimeoutHandoff())
+        XCTAssertTrue(driver.captureTimeoutNeedsReview)
         try driver.finishDiscoveryTimeoutHandoff(handoff)
         XCTAssertTrue(try PDDPendingDiscoveryStore(root: root).load().isEmpty)
         XCTAssertTrue(backend.writes.isEmpty)
@@ -883,6 +1053,9 @@ private final class InvestigationClock: @unchecked Sendable {
 
 @MainActor
 private final class InvestigationPDD: PDDAXBackend, PDDUnreadEvidenceDetecting {
+    var hideARow = false
+    var showPreviousPane = false
+    var hideActiveBeforeSelection = false
     var unreadA = true
     var failReads = false
     var reads = 0
@@ -916,6 +1089,9 @@ private final class InvestigationPDD: PDDAXBackend, PDDUnreadEvidenceDetecting {
     private var tokenOffset = 0
     func readSemanticTree() throws -> PDDAXSemanticTree {
         let tree = try readSnapshot()
+        if hideARow {
+            return .init(rootSnapshot: tree.rootSnapshot, nodes: tree.nodes.filter { $0.id.rawValue != 2 })
+        }
         guard tokenOffset > 0 else { return tree }
         return .init(rootSnapshot: tree.rootSnapshot, nodes: tree.nodes.map { node in
             .init(id: .init(rawValue: node.id.rawValue + tokenOffset),
@@ -932,6 +1108,16 @@ private final class InvestigationPDD: PDDAXBackend, PDDUnreadEvidenceDetecting {
             else { pendingSelectionReads = remaining - 1 }
         }
         var base = investigationTree(activeA: currentA, ids: currentA ? (hideAContent ? [] : (aHydrated ? ["oldA", partialA] : [partialA])) : ["oldB", partialB])
+        if currentA && showPreviousPane {
+            base = investigationTree(activeA: true, ids: ["oldB", partialB])
+        }
+        if !currentA && hideActiveBeforeSelection {
+            base = .init(rootSnapshot: base.rootSnapshot, nodes: base.nodes.map { node in
+                .init(id: node.id, parentID: node.parentID, role: node.role, value: node.value, title: node.title,
+                    domIdentifier: node.domIdentifier, domClasses: node.domClasses.subtracting(["active"]),
+                    actionNames: node.actionNames, isSettable: node.isSettable, frame: node.frame)
+            })
+        }
         if currentA && emptyContentReads > 0 {
             emptyContentReads -= 1
             base = investigationTree(activeA: true, ids: [])

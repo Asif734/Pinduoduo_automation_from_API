@@ -620,6 +620,76 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertTrue(f.generator.targetIDs.isEmpty)
     }
 
+    func testDiscoveryTimeoutRestartsBeforeAndAfterSubmissionWithoutSecondClick() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = SchedulerTestClock(Date(timeIntervalSince1970: 100))
+        let store = AutoReplyStore(rootDirectory: root)
+        let generator = ControlledReplyGenerator(delayNanoseconds: 0)
+        let candidate = PDDDiscoveryTimeoutHandoff(taskID: UUID(), uid: "GZC-000001",
+            locator: .init(domIdentifier: "conversation-1", nickname: "客户***"))
+        func scheduler(_ driver: ControlledAutoReplyDriver) throws -> AutoReplyScheduler {
+            try AutoReplyScheduler(driver: driver, generator: generator, store: store,
+                configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 }, now: { clock.value })
+        }
+        let initialDriver = ControlledAutoReplyDriver(capturesByUID: [:])
+        initialDriver.timeoutDiscoveryCandidate = candidate
+        let initial = try scheduler(initialDriver)
+        initial.start()
+        await initial.tick()
+        XCTAssertEqual(try store.load().transferTasks.first?.discoveryTimeout, candidate)
+        XCTAssertTrue(initialDriver.timeoutDiscoveryTransfers.isEmpty)
+        initial.stop()
+
+        let submitter = ControlledAutoReplyDriver(capturesByUID: [:])
+        submitter.timeoutDiscoverySubmission = .init(recipient: "客服乙", recipientIndex: 1,
+            priorNotices: [:], submittedAt: clock.value, allowsTimestampConfirmation: true)
+        let resumed = try scheduler(submitter)
+        resumed.start()
+        for _ in 0..<6 { await resumed.tick() }
+        XCTAssertEqual(submitter.timeoutDiscoveryTransfers, [candidate])
+        XCTAssertEqual(try store.load().transferTasks.first?.submission, submitter.timeoutDiscoverySubmission)
+        resumed.stop()
+
+        let verifier = ControlledAutoReplyDriver(capturesByUID: [:])
+        verifier.timeoutDiscoveryCandidate = candidate
+        let restored = try scheduler(verifier)
+        restored.start()
+        defer { restored.stop() }
+        for offset in [2.0, 5.0, 10.0] {
+            clock.value = Date(timeIntervalSince1970: 100 + offset)
+            for _ in 0..<6 { await restored.tick() }
+        }
+        XCTAssertEqual(verifier.timeoutVerificationAttempts, [candidate, candidate, candidate])
+        XCTAssertTrue(verifier.timeoutDiscoveryTransfers.isEmpty)
+        XCTAssertEqual(try store.load().transferTasks.count, 1)
+        XCTAssertTrue(restored.captureTimeoutNeedsReview)
+        XCTAssertTrue(generator.targetIDs.isEmpty)
+    }
+
+    func testConfirmedTimeoutReleasesDiscoveryTriggerAfterRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AutoReplyStore(rootDirectory: root)
+        let candidate = PDDDiscoveryTimeoutHandoff(taskID: UUID(), uid: "GZC-000001")
+        var state = AutoReplyPersistentState.empty
+        state.transferTasks = [.init(id: UUID(), sourceJobID: nil, uid: candidate.uid,
+            revision: try .init(digest: String(repeating: "a", count: 64), ordinal: 1),
+            reason: .none, state: .completed, createdAt: .distantPast,
+            submission: .init(recipient: "客服乙", recipientIndex: 1, priorNotices: [:], submittedAt: .distantPast),
+            discoveryTimeout: candidate)]
+        try store.save(state)
+        let driver = ControlledAutoReplyDriver(capturesByUID: [:])
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: ControlledReplyGenerator(delayNanoseconds: 0),
+            store: store, configuredMaximumConcurrentGenerations: 1, availableMemoryBytes: { 64 << 30 })
+        scheduler.start()
+        defer { scheduler.stop() }
+        for _ in 0..<8 { await scheduler.tick() }
+        XCTAssertEqual(driver.releasedTimeoutTriggers, [candidate])
+        XCTAssertEqual(try store.load().transferTasks.first?.discoveryTimeoutReleased, true)
+        XCTAssertTrue(driver.timeoutDiscoveryTransfers.isEmpty)
+    }
+
     func testOfficialEscalationSurvivesRestartAndDoesNotSubmitTwice() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2598,6 +2668,44 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertEqual(try store.load().jobs.map(\.state), [.queued, .failed])
     }
 
+    func testRestartParksLegacyFrozenRequestsWithUnboundMedia() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let uid = "GZC-000001"
+        let capture = try makeFrozenCapture(uid: uid, ids: ["followup"], after: .empty)
+        let store = AutoReplyStore(rootDirectory: root)
+        let hosted = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
+        var state = AutoReplyPersistentState.empty
+        for (index, jobState) in [AutoReplyJobState.quarantined, .queued].enumerated() {
+            let job = AutoReplyJob(id: UUID(), uid: uid, sequence: index + 1, state: jobState,
+                capture: capture, reply: nil, deliveryOutcome: .notSent, confirmedServiceMessageID: nil,
+                retries: 0, nextAttemptAt: nil, lastError: nil)
+            state.jobs.append(job)
+            let key = job.id.uuidString.lowercased()
+            let request = PinduoduoV2ReplyRequest(storeId: PinduoduoV2Configuration.storeID, customerUid: uid,
+                historyVersion: "batch-\(key)", idempotencyKey: key,
+                messages: [.init(id: "followup", role: .customer, text: "followup",
+                    occurredAt: PinduoduoV2DateCodec.string(Date()), mediaIds: ["old-image"])],
+                targetMessageIds: ["followup"], referencedMediaIds: ["old-image"], media: [], replyInstructions: "")
+            try hosted.save(.init(localJobID: job.id, customerUid: uid, historyVersion: request.historyVersion,
+                idempotencyKey: key, requestJSON: JSONEncoder().encode(request), files: [],
+                messageFingerprints: [:], mediaFingerprints: [:], createdAt: Date(), phase: .frozen))
+        }
+        state.nextSequence = 2
+        try store.save(state)
+
+        let scheduler = try AutoReplyScheduler(driver: ControlledAutoReplyDriver(capturesByUID: [:]),
+            generator: ControlledReplyGenerator(delayNanoseconds: 0), store: store)
+        XCTAssertEqual(scheduler.jobs.map(\.state), [.quarantined, .quarantined])
+        for job in scheduler.jobs {
+            XCTAssertTrue(job.lastError?.contains("PDD_INVALID_MEDIA_BINDING") == true)
+            let record = try XCTUnwrap(hosted.load(job.id))
+            XCTAssertEqual(record.phase, .failed)
+            let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: record.requestJSON)
+            XCTAssertEqual(request.messages.first?.mediaIds, ["old-image"], "Frozen bytes are retained for review")
+        }
+    }
+
     func testTerminalSourceBoundSupplementRequestStillPromotesAfterRestart() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("pdd-source-bound-supplement-\(UUID().uuidString)")
@@ -2768,6 +2876,44 @@ final class AutoReplySchedulerTests: XCTestCase {
 
         XCTAssertEqual(driver.sendCallCount, 2)
         XCTAssertEqual(scheduler.jobs.prefix(2).map(\.state), [.completed, .completed])
+    }
+
+    func testLegacyStagedCaptureDropsLateImageOnRestartAndKeepsNewText() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let uid = "GZC-000001"
+        let date = Date()
+        let first = PDDChatMessage(id: "middlePanel_list_1796177395748", sender: .customer, content: "first",
+            displayTime: nil, kind: .text, capturedAt: date)
+        let old = PDDChatMessage(id: "middlePanel_list_1796095253329", sender: .customer, content: "[图片]",
+            displayTime: nil, kind: .image, capturedAt: date)
+        let next = PDDChatMessage(id: "middlePanel_list_1796177432546", sender: .customer, content: "followup",
+            displayTime: nil, kind: .text, capturedAt: date)
+        let cursor = try AutoReplyTimeline.make(messages: [first]).cursor
+        let history = [first, old, next]
+        let timeline = try AutoReplyTimeline.make(messages: history)
+        let legacy = AutoReplyCapture(uid: uid, fullHistory: history,
+            batch: try timeline.freeze(after: cursor), customerCursor: timeline.cursor, unexpectedServiceMessageIDs: [])
+        let receipts = CustomerMessageReceipts(root: root)
+        try receipts.capture(legacy)
+        var request = AutoReplyCaptureRequest(uid: uid, kind: .ordinary, baseCursor: cursor)
+        request.stagedCapture = legacy
+        request.remainingMediaMessageIDs = [old.id]
+        var state = AutoReplyPersistentState.empty
+        state.answeredCursors[uid] = cursor
+        state.pendingCaptureRequests = [request]
+        let store = AutoReplyStore(rootDirectory: root)
+        try store.save(state)
+        let driver = ControlledAutoReplyDriver(capturesByUID: [:])
+        let generator = ControlledReplyGenerator(delayNanoseconds: 0)
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: generator, store: store)
+        scheduler.start()
+        defer { scheduler.stop() }
+        for _ in 0..<8 where scheduler.jobs.isEmpty { await scheduler.tick() }
+        XCTAssertTrue(driver.mediaCaptureIDs.isEmpty)
+        XCTAssertEqual(scheduler.jobs.map { $0.capture.batch?.customerMessageIDs }, [[next.id]])
+        XCTAssertTrue(scheduler.jobs.first?.capture.fullHistory.contains { $0.id == old.id } == true)
+        XCTAssertEqual(try receipts.receipts(uid: uid)[old.id]?.closureReason, "late-history-context-only")
     }
 
     func testVerifiedMixedBatchIsPersistedBeforeOpeningMediaAndResumesAfterRestart() async throws {
@@ -4139,15 +4285,35 @@ final class ControlledAutoReplyDriver: AutoReplyAutomationDriver {
 
     var timeoutDiscoveryCandidate: PDDDiscoveryTimeoutHandoff?
     private(set) var timeoutDiscoveryTransfers: [PDDDiscoveryTimeoutHandoff] = []
+    var timeoutDiscoverySubmission: PDDReplyThenTransferAttempt?
+    private(set) var timeoutVerificationAttempts: [PDDDiscoveryTimeoutHandoff] = []
+    private(set) var releasedTimeoutTriggers: [PDDDiscoveryTimeoutHandoff] = []
 
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { timeoutDiscoveryCandidate }
 
-    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, lease: UIOperationLease) async throws -> AutoReplyTransferResult {
+    func transferDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, excludedRecipients: Set<String>,
+                                  lease: UIOperationLease, beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
         try lease.validate()
         XCTAssertEqual(lease.uid, candidate.uid)
         timeoutDiscoveryTransfers.append(candidate)
         timeoutDiscoveryCandidate = nil
-        return .transferred(agentLabel: "客服甲")
+        if let submission = timeoutDiscoverySubmission {
+            try beforeSubmitting(submission)
+            return .ambiguous("no notice yet")
+        }
+        return .confirmed(agentLabel: "客服甲")
+    }
+
+    func verifyDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, attempt: PDDReplyThenTransferAttempt,
+                                lease: UIOperationLease) async throws -> PDDReplyThenTransferResult {
+        try lease.validate()
+        timeoutVerificationAttempts.append(candidate)
+        return .ambiguous("no notice yet")
+    }
+
+    func finishDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff) throws {
+        releasedTimeoutTriggers.append(candidate)
     }
 
     var verifiedCaptures: [String: AutoReplyCapture] = [:]

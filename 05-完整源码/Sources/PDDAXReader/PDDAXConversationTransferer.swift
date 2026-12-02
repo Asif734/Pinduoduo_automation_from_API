@@ -20,9 +20,15 @@ protocol PDDLiveConversationTransferring: AnyObject {
     ) async throws -> PDDReplyThenTransferResult
     func verifyOfficialEscalation(_ escalation: PDDOfficialEscalation, attempt: PDDReplyThenTransferAttempt,
                                   lease: UIOperationLease) async throws -> PDDReplyThenTransferResult
-    func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
-                                  verify: @escaping (PDDAXSemanticTree) throws -> Void,
-                                  beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult
+    func transferDiscoveryTimeout(uid: String, excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  open: () async throws -> PDDAXSemanticTree,
+                                  matches: @escaping (PDDAXSemanticTree) -> Bool,
+                                  confirmationMatches: @escaping (PDDAXSemanticTree) -> Bool,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult
+    func verifyDiscoveryTimeout(uid: String, attempt: PDDReplyThenTransferAttempt, lease: UIOperationLease,
+                                open: () async throws -> PDDAXSemanticTree,
+                                matches: (PDDAXSemanticTree) -> Bool) async throws -> PDDReplyThenTransferResult
 }
 
 extension PDDLiveConversationTransferring {
@@ -50,10 +56,19 @@ extension PDDLiveConversationTransferring {
         .ambiguous("转接执行器无法核对转移结果")
     }
 
-    func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
-                                  verify: @escaping (PDDAXSemanticTree) throws -> Void,
-                                  beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult {
+    func transferDiscoveryTimeout(uid: String, excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  open: () async throws -> PDDAXSemanticTree,
+                                  matches: @escaping (PDDAXSemanticTree) -> Bool,
+                                  confirmationMatches: @escaping (PDDAXSemanticTree) -> Bool,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
         .failed("转接执行器无法核对捕获超时会话")
+    }
+
+    func verifyDiscoveryTimeout(uid: String, attempt: PDDReplyThenTransferAttempt, lease: UIOperationLease,
+                                open: () async throws -> PDDAXSemanticTree,
+                                matches: (PDDAXSemanticTree) -> Bool) async throws -> PDDReplyThenTransferResult {
+        .ambiguous("转接执行器无法核对捕获超时会话的转移结果")
     }
 
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
@@ -206,6 +221,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         open: () async throws -> PDDAXSemanticTree, matches: @escaping (PDDAXSemanticTree) -> Bool,
         confirmationMatches: ((PDDAXSemanticTree) -> Bool)? = nil,
         previouslyTransferred: ((PDDAXSemanticTree) -> String?)? = nil,
+        requireTail: Bool = true,
         beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult {
         func verify(_ tree: PDDAXSemanticTree) throws {
@@ -229,14 +245,15 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             guard !PDDAXControlSelection.isTransferDialogVisible(in: initial.nodes) else {
                 throw PDDTransferPrecommitError(detail: "转移弹窗已打开，无法核对来源")
             }
+            let history = transferHistory(in: initial.rootSnapshot)
+            let tailID = history?.children.last(where: {
+                $0.attribute(named: "AXDOMIdentifier")?.hasPrefix("middlePanel_list_") == true
+            })?.attribute(named: "AXDOMIdentifier")
             guard let agent = PDDAXIncomingTransfer.currentAgent(in: initial.rootSnapshot), !agent.isEmpty,
-                  let history = transferHistory(in: initial.rootSnapshot),
-                  let tailID = history.children.last(where: {
-                      $0.attribute(named: "AXDOMIdentifier")?.hasPrefix("middlePanel_list_") == true
-                  })?.attribute(named: "AXDOMIdentifier") else {
+                  !requireTail || tailID != nil else {
                 throw PDDTransferPrecommitError(detail: "转移前无法核对原会话消息或当前客服账号")
             }
-            let priorNotices = noticeCounts(in: history)
+            let priorNotices = history.map { noticeCounts(in: $0) } ?? [:]
             let originalID = PDDConversationSnapshotLocator.activeIdentifier(in: initial.rootSnapshot)
             let originalLocator = PDDConversationSnapshotLocator.current(in: initial.rootSnapshot)
 
@@ -299,7 +316,8 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                     }
                     let checkpoint = PDDReplyThenTransferAttempt(recipient: action.agentLabel, recipientIndex: index,
                         priorNotices: priorNotices, submittedAt: Date(),
-                        baselineTailMessageID: tailID, priorRejections: transferRejections(for: action.agentLabel, in: current.rootSnapshot))
+                        baselineTailMessageID: tailID, priorRejections: transferRejections(for: action.agentLabel, in: current.rootSnapshot),
+                        allowsTimestampConfirmation: requireTail ? nil : true)
                     try beforeSubmitting(checkpoint)
                     attempt = checkpoint
                     AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started", detail: action.agentLabel)
@@ -325,6 +343,8 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             return .ambiguous("尚未在原会话确认选定客服接收转移")
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as PDDDiscoveryTimeoutAlreadyResolved {
+            throw error
         } catch let error as UIOperationLeaseError {
             throw error
         } catch {
@@ -386,6 +406,16 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                 return .confirmed(agentLabel: attempt.recipient)
             }
         }
+        if attempt.baselineTailMessageID == nil, attempt.allowsTimestampConfirmation == true,
+           let history = transferHistory(in: tree.rootSnapshot),
+           let notice = PDDAXIncomingTransfer.transferNotices(in: history).last,
+           notice.hasStableID, notice.recipient == attempt.recipient,
+           let milliseconds = PDDChatParser.nativeMessageMilliseconds(notice.marker),
+           Date(timeIntervalSince1970: Double(milliseconds) / 1_000) >= attempt.submittedAt,
+           isNewNotice(notice, in: noticeCounts(in: history), after: attempt.priorNotices) {
+            _ = confirmTransfer(uid: uid, account: attempt.recipient, at: attempt.recipientIndex)
+            return .confirmed(agentLabel: attempt.recipient)
+        }
         if allowRejection,
            let detail = transferRejections(for: attempt.recipient, in: tree.rootSnapshot).subtracting(attempt.priorRejections).sorted().first {
             return .explicitRejection(detail)
@@ -416,11 +446,29 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         return Set(visit(root))
     }
 
-    func transferDiscoveryTimeout(uid: String, lease: UIOperationLease,
-                                  verify: @escaping (PDDAXSemanticTree) throws -> Void,
-                                  beforeInvokingTransfer: @escaping () throws -> Void) async throws -> AutoReplyTransferResult {
-        try await transferInRotation(uid: uid, expectedTargets: nil, lease: lease,
-            verify: verify, beforeInvokingTransfer: beforeInvokingTransfer)
+    func transferDiscoveryTimeout(uid: String, excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  open: () async throws -> PDDAXSemanticTree,
+                                  matches: @escaping (PDDAXSemanticTree) -> Bool,
+                                  confirmationMatches: @escaping (PDDAXSemanticTree) -> Bool,
+                                  beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
+    ) async throws -> PDDReplyThenTransferResult {
+        try await transferVerifiedChat(uid: uid, excludedRecipients: excludedRecipients, lease: lease,
+            open: open, matches: matches, confirmationMatches: confirmationMatches, requireTail: false,
+            beforeSubmitting: beforeSubmitting)
+    }
+
+    func verifyDiscoveryTimeout(uid: String, attempt: PDDReplyThenTransferAttempt, lease: UIOperationLease,
+                                open: () async throws -> PDDAXSemanticTree,
+                                matches: (PDDAXSemanticTree) -> Bool) async throws -> PDDReplyThenTransferResult {
+        try checkLease(lease, uid: uid)
+        try await backend.prepareForeground()
+        try checkLease(lease, uid: uid)
+        let tree = try await open()
+        try checkLease(lease, uid: uid)
+        if matches(tree), let result = replyHandoffResult(uid: uid, attempt: attempt, in: tree, allowRejection: false) {
+            return result
+        }
+        return .ambiguous("原捕获超时会话仍无本次转移的接收凭据")
     }
 
     private func transferInRotation(uid: String, expectedTargets: Set<String>?,

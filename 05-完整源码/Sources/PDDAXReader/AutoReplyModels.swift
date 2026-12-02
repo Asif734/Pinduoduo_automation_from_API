@@ -369,6 +369,7 @@ struct PDDReplyThenTransferAttempt: Codable, Equatable, Sendable {
     let submittedAt: Date
     var baselineTailMessageID: String? = nil
     var priorRejections: Set<String> = []
+    var allowsTimestampConfirmation: Bool? = nil
 }
 
 struct AutoReplyTransferTask: Codable, Equatable, Sendable, Identifiable {
@@ -388,6 +389,8 @@ struct AutoReplyTransferTask: Codable, Equatable, Sendable, Identifiable {
     var precommitFailures: Int? = nil
     var rejectedRecipient: String? = nil
     var officialEscalation: PDDOfficialEscalation? = nil
+    var discoveryTimeout: PDDDiscoveryTimeoutHandoff? = nil
+    var discoveryTimeoutReleased: Bool? = nil
 }
 
 struct AutoReplyEvent: Codable, Equatable, Sendable, Identifiable {
@@ -420,6 +423,7 @@ struct AutoReplyCaptureRequest: Codable, Equatable, Sendable, Identifiable {
     var stagedCapture: AutoReplyCapture? = nil
     var stagedCaptureAt: Date? = nil
     var remainingMediaMessageIDs: [String]? = nil
+    var replyTargetsVerified: Bool? = nil
 
     init(
         id: UUID = UUID(),

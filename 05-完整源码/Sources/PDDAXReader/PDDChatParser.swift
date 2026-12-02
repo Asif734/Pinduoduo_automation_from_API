@@ -38,6 +38,12 @@ enum PDDChatParser {
         return value
     }
 
+    static func imageCaptionID(imageID: String, caption: String) -> String {
+        let digest = SHA256.hash(data: Data("\(imageID)\u{1f}\(caption)".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return "pdd-image-caption-" + digest
+    }
+
     static func isEmojiPreview(_ value: String) -> Bool {
         if value.hasPrefix("["), value.hasSuffix("]") {
             let nonEmoji: Set<String> = [
@@ -68,9 +74,7 @@ enum PDDChatParser {
                 messages.append(message)
                 if message.sender == .customer, message.kind == .image,
                    let caption = imageCaption(in: node) {
-                    let digest = SHA256.hash(data: Data("\(message.id)\u{1f}\(caption)".utf8))
-                        .map { String(format: "%02x", $0) }.joined()
-                    messages.append(.init(id: "pdd-image-caption-" + digest,
+                    messages.append(.init(id: imageCaptionID(imageID: message.id, caption: caption),
                         sender: .customer, content: caption, displayTime: message.displayTime,
                         kind: .text, capturedAt: capturedAt))
                 }

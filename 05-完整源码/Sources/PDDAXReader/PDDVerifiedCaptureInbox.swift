@@ -13,6 +13,7 @@ struct PDDVerifiedCaptureInbox {
         var acknowledged: Bool? = nil
         var firstUnreadCustomerID: String? = nil
         var firstVerifiedProductCardID: String? = nil
+        var verifiedUnreadMessageIDs: Set<String>? = nil
     }
     let root: URL
     private var directory: URL { root.appendingPathComponent("capture-inbox", isDirectory: true) }
@@ -43,15 +44,18 @@ struct PDDVerifiedCaptureInbox {
     }
     func stage(uid: String, locator: PDDConversationLocator, messages: [PDDChatMessage],
                snapshot: AXNodeSnapshot, unread: Bool, at date: Date,
-               firstVerifiedProductCardID: String? = nil) throws {
+               firstVerifiedProductCardID: String? = nil, verifiedUnreadMessageID: String? = nil) throws {
         let old = try load(uid: uid)
         let unreadStart = (messages.lastIndex { $0.sender == .service } ?? -1) + 1
         let firstUnreadCustomerID = old?.firstUnreadCustomerID
             ?? (unread ? messages.dropFirst(unreadStart).first { $0.sender == .customer }?.id : nil)
+        var verifiedIDs = old?.verifiedUnreadMessageIDs ?? []
+        if let verifiedUnreadMessageID { verifiedIDs.insert(verifiedUnreadMessageID) }
         let entry = Entry(uid: uid, locator: locator, messages: Self.merging(old?.messages ?? [], messages),
             snapshot: .init(snapshot), unread: unread || old?.unread == true, capturedAt: old?.capturedAt ?? date,
             firstUnreadCustomerID: firstUnreadCustomerID,
-            firstVerifiedProductCardID: old?.firstVerifiedProductCardID ?? firstVerifiedProductCardID)
+            firstVerifiedProductCardID: old?.firstVerifiedProductCardID ?? firstVerifiedProductCardID,
+            verifiedUnreadMessageIDs: verifiedIDs.isEmpty ? nil : verifiedIDs)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try JSONEncoder().encode(entry).write(to: url(uid), options: .atomic)
     }

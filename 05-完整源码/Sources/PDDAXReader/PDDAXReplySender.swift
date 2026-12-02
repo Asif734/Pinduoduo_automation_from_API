@@ -10,7 +10,7 @@ final class PDDAXReplySender {
     private let writeVerificationTimeout: TimeInterval
     private let pollIntervalNanoseconds: UInt64
     private let logRoot: URL?
-    private let observeSnapshot: (@MainActor (String, AXNodeSnapshot) throws -> Void)?
+    private let observeSnapshot: (@MainActor (String, AXNodeSnapshot, Set<String>) throws -> Void)?
     private let imageUploader: any PDDOutgoingImageUploading
     private let imageConfirmationTimeout: TimeInterval
     private let imagePreviewClicker: any PDDTransferClicking
@@ -22,7 +22,7 @@ final class PDDAXReplySender {
         writeVerificationTimeout: TimeInterval = 1.0,
         pollIntervalNanoseconds: UInt64 = 85_000_000,
         logRoot: URL? = nil,
-        observeSnapshot: (@MainActor (String, AXNodeSnapshot) throws -> Void)? = nil,
+        observeSnapshot: (@MainActor (String, AXNodeSnapshot, Set<String>) throws -> Void)? = nil,
         imageUploader: (any PDDOutgoingImageUploading)? = nil,
         imageConfirmationTimeout: TimeInterval = 20,
         imagePreviewClicker: (any PDDTransferClicking)? = nil
@@ -68,7 +68,7 @@ final class PDDAXReplySender {
                 guard matches(uid: uid, tree: tree, expectedIDs: realIDs) else {
                     throw DatasetReplyImageError.invalid("图片发送前 UID 不匹配")
                 }
-                try observeSnapshot?(uid, tree.rootSnapshot)
+                try observeSnapshot?(uid, tree.rootSnapshot, realIDs)
                 var receipt = try receipts.load(deliveryID: deliveryID, hash: image.sha256)
                 var maySendPreview = false
                 if let existing = receipt {
@@ -99,7 +99,7 @@ final class PDDAXReplySender {
                         guard matches(uid: uid, tree: current, expectedIDs: realIDs) else {
                             throw DatasetReplyImageError.invalid("粘贴图片前 UID 变化")
                         }
-                        try observeSnapshot?(uid, current.rootSnapshot)
+                        try observeSnapshot?(uid, current.rootSnapshot, realIDs)
                         try image.verify(in: logRoot)
                         if receipt == nil {
                             let submitted = PDDOutgoingImageReceipt(uid: uid, imageSHA256: image.sha256,
@@ -120,7 +120,7 @@ final class PDDAXReplySender {
                     try Task.checkCancellation()
                     let current = try backend.readSemanticTree()
                     guard matches(uid: uid, tree: current, expectedIDs: realIDs) else { return .uncertain("图片上传后 UID 变化") }
-                    try observeSnapshot?(uid, current.rootSnapshot)
+                    try observeSnapshot?(uid, current.rootSnapshot, realIDs)
                     let newIDs = PDDOutgoingImageControls.confirmedImageMessageIDs(in: current)
                         .subtracting(submitted.baselineMessageIDs)
                     if newIDs.count == 1, let id = newIDs.first {
@@ -268,7 +268,7 @@ final class PDDAXReplySender {
         }
         AutomationStepLog.record(root: logRoot, uid: uid, step: "reply-target-verified",
             detail: "route=\(opener.recipientVerificationReason(uid: uid, expectedCustomerMessageIDs: realMessageIDs, in: initialTree) ?? "unknown") ocr_required=false")
-        do { try observeSnapshot?(uid, initialTree.rootSnapshot) }
+        do { try observeSnapshot?(uid, initialTree.rootSnapshot, realMessageIDs) }
         catch { return .failedBeforeSend("保存客户消息失败：\(error.localizedDescription)") }
 
         let initialComposer: AXElementToken
@@ -315,7 +315,7 @@ final class PDDAXReplySender {
             return .discardedBeforeSend("转入会话已回复或转接边界已变化")
         }
         AutomationStepLog.record(root: logRoot, uid: uid, step: "reply-composer-verified")
-        do { try observeSnapshot?(uid, beforePress.rootSnapshot) }
+        do { try observeSnapshot?(uid, beforePress.rootSnapshot, realMessageIDs) }
         catch { return .failedBeforeSend("保存客户消息失败：\(error.localizedDescription)") }
         let initialWarnings = wordingWarnings(in: initialTree.rootSnapshot)
         let beforePressWarnings = wordingWarnings(in: beforePress.rootSnapshot)
@@ -346,7 +346,7 @@ final class PDDAXReplySender {
             do {
                 let confirmation = try backend.readSemanticTree()
                 if matches(uid: uid, tree: confirmation, expectedIDs: realMessageIDs) {
-                    do { try observeSnapshot?(uid, confirmation.rootSnapshot) }
+                    do { try observeSnapshot?(uid, confirmation.rootSnapshot, realMessageIDs) }
                     catch { return .uncertain("已发送，但保存最新客户消息失败：\(error.localizedDescription)") }
                 }
                 let candidates = PDDChatParser.parse(root: confirmation.rootSnapshot).messages.filter {
@@ -426,7 +426,7 @@ final class PDDAXReplySender {
         guard matches(uid: canonicalUID, tree: tree, expectedIDs: realIDs) else {
             return .uncertain("等待打开对应客户会话后核对，不主动切换会话")
         }
-        try observeSnapshot?(canonicalUID, tree.rootSnapshot)
+        try observeSnapshot?(canonicalUID, tree.rootSnapshot, realIDs)
         let messages = PDDChatParser.parse(root: tree.rootSnapshot).messages
         let lastTarget = messages.lastIndex { realIDs.contains($0.id) && $0.sender == .customer }
         let handoff = expectedCustomerMessageIDs.first { $0.hasPrefix(FrozenCustomerBatch.incomingHandoffPrefix) }

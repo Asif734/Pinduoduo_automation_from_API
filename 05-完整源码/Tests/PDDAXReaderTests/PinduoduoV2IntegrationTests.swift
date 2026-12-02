@@ -278,6 +278,31 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         XCTAssertEqual(transport.requests.count, 3)
     }
 
+    func testRejectedMediaBindingStaysTerminalOnGeneratorRetry() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let capture = try makeCapture(uid: "customer", messages: [message("q", .customer, "followup", seconds: 0)], targets: ["q"])
+        let id = UUID()
+        let transport = RecordingV2Transport(responses: [
+            .success(response(status: 200, body: readyStatusJSON())),
+            .success(response(status: 400, body: json(["code": "PDD_INVALID_MEDIA_BINDING"])))
+        ])
+        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root, client: .init(transport: transport),
+            credentials: FixedV2Credential(value: "key"))
+        for _ in 0..<2 {
+            do {
+                _ = try await generator.generate(jobID: id, capture: capture)
+                XCTFail("A rejected request cannot generate a reply")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("PDD_INVALID_MEDIA_BINDING"))
+            }
+        }
+        let retry = try XCTUnwrap(PinduoduoV2GenerationOutboxStore(rootDirectory: root).load(id))
+        XCTAssertEqual(retry.phase, .failed)
+        XCTAssertEqual(retry.lastErrorCode, "PDD_INVALID_MEDIA_BINDING")
+        XCTAssertEqual(transport.requests.map { $0.request.httpMethod }, ["GET", "POST"])
+    }
+
     func testAcceptanceBindingFailureNamesOnlyRejectedField() async throws {
         let root = temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let record = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: UUID(),
@@ -616,6 +641,36 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         XCTAssertEqual(request.media[1].timestampMs, 1_250)
         XCTAssertEqual(record.files.map(\.mediaID), request.media.map(\.id))
         XCTAssertTrue(record.files.allSatisfy { !$0.path.hasSuffix(".mp4") })
+    }
+
+    func testPreviouslySynchronizedVisualUsesOnlyTopLevelReference() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let imageURL = root.appendingPathComponent("photo.jpg")
+        let bytes = Data([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+        try bytes.write(to: imageURL)
+        let photo = PDDChatMessage(id: "photo", sender: .customer, content: "[图片]",
+            displayTime: nil, kind: .image, capturedAt: Date())
+        let followup = message("question", .customer, "What does the photo show?", seconds: 0)
+        let builder = PinduoduoV2RequestBuilder(rootDirectory: root)
+        var capture = try makeCapture(uid: "retained-visual", messages: [photo], targets: [photo.id])
+        capture.imageAttachments = [.init(messageID: photo.id, sourceURL: imageURL, localURL: imageURL,
+            mimeType: "image/jpeg", byteCount: bytes.count, sha256: sha256(bytes))]
+        let first = try builder.freeze(localJobID: UUID(), capture: capture)
+        let mediaID = try XCTUnwrap(first.files.first?.mediaID)
+        try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: capture.uid)
+            .markAccepted(messages: first.messageFingerprints, media: first.mediaFingerprints)
+
+        for targets in [[followup.id], [photo.id, followup.id]] {
+            var next = try makeCapture(uid: capture.uid, messages: [photo, followup], targets: targets)
+            next.imageAttachments = capture.imageAttachments
+            let record = try builder.freeze(localJobID: UUID(), capture: next)
+            let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: record.requestJSON)
+            XCTAssertEqual(request.referencedMediaIds, [mediaID])
+            XCTAssertTrue(request.messages.allSatisfy { $0.mediaIds.isEmpty })
+            XCTAssertTrue(request.media.isEmpty)
+            XCTAssertTrue(record.files.isEmpty)
+        }
     }
 
     func testBuilderRejectsTextDerivedFallbackTargetID() throws {

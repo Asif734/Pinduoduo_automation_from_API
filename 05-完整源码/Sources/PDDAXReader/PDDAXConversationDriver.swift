@@ -68,6 +68,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     private var unreadUIDs = Set<String>()
     private var restoredPendingDiscovery = false
     private var timeoutHandoff: PDDDiscoveryTimeoutHandoff?
+    private(set) var captureTimeoutNeedsReview = false
     private var officialEscalations: [PDDOfficialEscalation] = []
     private var nextOfficialInspection: [String: Date] = [:]
     private var observedAXMessageIDs = Set<String>()
@@ -110,6 +111,8 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         self.now = now
         self.chatStore = chatStore
         self.allowedUIDs = allowedUIDs
+        self.captureTimeoutNeedsReview = ((try? PDDPendingDiscoveryStore(root: chatStore.rootDirectory).load()) ?? [])
+            .contains(where: \.timeoutNeedsReview)
         self.ocrSupplement = ocrSupplement
         self.unreadEvidence = unreadEvidence ?? PDDLiveUnreadEvidenceDetector()
         self.imageResolver = imageResolver
@@ -167,7 +170,8 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                     snapshot: entry.snapshot, unread: entry.unread || old?.unread == true,
                     capturedAt: old?.capturedAt ?? entry.capturedAt,
                     firstUnreadCustomerID: old?.firstUnreadCustomerID ?? entry.firstUnreadCustomerID,
-                    firstVerifiedProductCardID: old?.firstVerifiedProductCardID ?? entry.firstVerifiedProductCardID)
+                    firstVerifiedProductCardID: old?.firstVerifiedProductCardID ?? entry.firstVerifiedProductCardID,
+                    verifiedUnreadMessageIDs: (old?.verifiedUnreadMessageIDs ?? []).union(entry.verifiedUnreadMessageIDs ?? []))
             } catch {
                 discoveryLog("capture-inbox-owner-deferred", uid: entry.uid, detail: error.localizedDescription)
             }
@@ -249,14 +253,14 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         guard rows.count == 1, let row = rows.first else {
             throw PDDTransferPrecommitError(detail: "原平台客服协助会话不可见或会话行不唯一")
         }
-        let current = try await readAfterOfficialSelection(row) { escalation.matches($0) }
+        let current = try await readAfterSelection(row) { escalation.matches($0) }
         guard escalation.matches(current) else {
             throw PDDTransferPrecommitError(detail: "原平台客服协助会话或通知尚无法核对")
         }
         return current
     }
 
-    private func readAfterOfficialSelection(
+    private func readAfterSelection(
         _ row: PDDConversationRow<AXElementToken>, matches: (PDDAXSemanticTree) -> Bool
     ) async throws -> PDDAXSemanticTree {
         _ = try pressConversationRow(row)
@@ -271,64 +275,104 @@ final class PDDAXConversationDriver: PDDConversationOpening {
 
     func discoveryTimeoutHandoff() -> PDDDiscoveryTimeoutHandoff? { timeoutHandoff }
 
-    func beginDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws {
-        var tasks = try discoveryStore.load()
-        guard let index = tasks.firstIndex(where: { $0.id == candidate.taskID }),
-              tasks[index].isOverdueForHandoff(at: now()) else {
-            throw PDDTransferPrecommitError(detail: "捕获超时任务已经处理")
-        }
-        // Persist before invoking the transfer UI. A crash cannot cause a second handoff.
-        tasks[index].timeoutHandoffAttemptedAt = now()
-        try discoveryStore.save(tasks)
+    func matchesDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, in tree: PDDAXSemanticTree,
+                                 afterSubmission: Bool) -> Bool {
+        guard let task = try? timeoutTask(for: candidate, afterSubmission: afterSubmission) else { return false }
+        if afterSubmission { return (try? timeoutTargetUID(task: task, in: tree)) == candidate.uid }
+        return (try? timeoutHandoffUID(task: task, in: tree)) == candidate.uid
     }
 
-    func verifyDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff, in tree: PDDAXSemanticTree) throws {
-        guard let task = try discoveryStore.load().first(where: { $0.id == candidate.taskID }),
-              try timeoutHandoffUID(task: task, in: tree) == candidate.uid else {
-            throw PDDTransferPrecommitError(detail: "无法核对捕获超时的原会话，或消息已可读取")
+    func openDiscoveryTimeout(_ candidate: PDDDiscoveryTimeoutHandoff, afterSubmission: Bool) async throws -> PDDAXSemanticTree {
+        let task = try timeoutTask(for: candidate, afterSubmission: afterSubmission)
+        let tree = try backend.readSemanticTree()
+        if matchesDiscoveryTimeout(candidate, in: tree, afterSubmission: afterSubmission) { return tree }
+        guard !PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else {
+            throw PDDTransferPrecommitError(detail: "其他转移弹窗仍然打开")
         }
+        let rows = try PDDAXControlSelection.conversationRows(in: tree.nodes)
+        guard let row = pendingRow(task, in: rows) else {
+            throw PDDTransferPrecommitError(detail: "原捕获超时会话不在列表中")
+        }
+        let active = try PDDAXControlSelection.currentConversationRow(in: tree.nodes)
+        let previous = active?.rowID == row.rowID ? [] : customerIDs(in: tree)
+        let current = try await readAfterSelection(row) { current in
+            previous.isDisjoint(with: customerIDs(in: current))
+                && matchesDiscoveryTimeout(candidate, in: current, afterSubmission: afterSubmission)
+        }
+        guard previous.isDisjoint(with: customerIDs(in: current)),
+              matchesDiscoveryTimeout(candidate, in: current, afterSubmission: afterSubmission) else {
+            throw PDDTransferPrecommitError(detail: "原会话身份无法核对，或客户消息现已可读取")
+        }
+        return current
+    }
+
+    private func timeoutTask(for candidate: PDDDiscoveryTimeoutHandoff, afterSubmission: Bool) throws -> PDDPendingDiscovery {
+        if let task = try discoveryStore.load().first(where: { candidate.matchesTrigger($0) }) {
+            guard afterSubmission || task.isOverdueForHandoff(at: now()) else { throw PDDDiscoveryTimeoutAlreadyResolved() }
+            return task
+        }
+        guard afterSubmission, let locator = candidate.locator else { throw PDDDiscoveryTimeoutAlreadyResolved() }
+        var task = PDDPendingDiscovery(locator: locator, occurrence: 0, unread: true, at: now())
+        task.resolvedUID = candidate.uid
+        return task
     }
 
     func finishDiscoveryTimeoutHandoff(_ candidate: PDDDiscoveryTimeoutHandoff) throws {
         let tasks = try discoveryStore.load()
-        try releaseDiscoveryTasks(tasks, keeping: tasks.filter { $0.id != candidate.taskID },
+        guard tasks.contains(where: { candidate.matchesTrigger($0) }) else { return }
+        try releaseDiscoveryTasks(tasks, keeping: tasks.filter { !candidate.matchesTrigger($0) },
             uid: candidate.uid, step: "discovery-timeout-handoff-confirmed")
         unreadUIDs.remove(candidate.uid)
     }
 
-    private func timeoutHandoffUID(task: PDDPendingDiscovery, in tree: PDDAXSemanticTree) throws -> String? {
+    private func timeoutTargetUID(task: PDDPendingDiscovery, in tree: PDDAXSemanticTree) throws -> String? {
         guard task.identityConflictAt == nil,
-              selectedPendingRow(task, in: tree) != nil,
-              PDDAXIncomingTransfer.unansweredHandoff(in: tree.rootSnapshot) == nil,
-              PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes)
-                || (try? PDDAXControlSelection.transferConversationTrigger(in: tree.nodes)) != nil
-        else { return nil }
-
-        let visible = PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot)
-        let actual = Set(visible.messages.filter { $0.sender == .customer }.map(\.id))
-        let emptyTailID = PDDChatParser.emptyCustomerTailID(in: tree.rootSnapshot)
-        let owner = try identities.owner(messageIDs: actual.union([emptyTailID].compactMap { $0 }))
+              selectedPendingRow(task, in: tree) != nil, rowAndPaneLabelsAgree(in: tree) else { return nil }
+        if task.locator.normalizedIdentifier == nil {
+            let rows = try PDDAXControlSelection.conversationRows(in: tree.nodes)
+            guard rows.filter({ $0.visibleLabel == task.locator.normalizedNickname }).count == 1 else { return nil }
+        }
+        let owner = try identities.owner(messageIDs: customerIDs(in: tree))
         let stableID = task.locator.normalizedIdentifier
         let known = try identities.owner(stableID: stableID)
+        let named = try identities.canonicalUID(PDDConversationKey.make(locator: task.locator))
+        let corroboratedNameOwner = owner == named ? owner : nil
         guard let proposedUID = task.resolvedUID ?? known ?? stableID.map({
             PDDConversationKey.make(locator: .init(domIdentifier: $0, nickname: task.locator.nickname))
-        }) else { return nil }
+        }) ?? corroboratedNameOwner else { return nil }
         let uid = try identities.canonicalUID(proposedUID)
         guard isAllowed(uid), known == nil || known == uid, owner == nil || owner == uid else { return nil }
 
         let proof = PDDAXRecipientVerification.reason(uid: uid, locator: task.locator,
             expectedAXMessageIDs: try identities.anchors(uid: uid), tree: tree)
         guard proof == "ax-conversation-id" || (proof == "ax-customer-message-id" && owner == uid) else { return nil }
+        return uid
+    }
+
+    private func timeoutHandoffUID(task: PDDPendingDiscovery, in tree: PDDAXSemanticTree) throws -> String? {
+        guard let uid = try timeoutTargetUID(task: task, in: tree),
+              try timeoutBlocker(task: task, target: uid, tree: tree) == nil else { return nil }
+        return uid
+    }
+
+    private func timeoutBlocker(task: PDDPendingDiscovery, target: String?, tree: PDDAXSemanticTree) throws -> String? {
+        guard let uid = target else { return "original-chat-identity-unverified" }
+        if PDDAXIncomingTransfer.unansweredHandoff(in: tree.rootSnapshot) != nil { return "incoming-handoff-readable" }
+        let visible = PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot)
+        let actual = Set(visible.messages.filter { $0.sender == .customer }.map(\.id))
+        let emptyTailID = PDDChatParser.emptyCustomerTailID(in: tree.rootSnapshot)
         // An existing transcript is safe only when it belongs to this customer.
         // New readable messages take the normal capture route.
         let history = Set(try chatStore.loadAXFirst(uid: uid).filter { $0.sender == .customer }.map(\.id))
-        if !actual.isEmpty, owner != uid || !actual.isSubset(of: history) { return nil }
+        if !actual.isSubset(of: history) { return "new-readable-customer-message" }
         if let emptyTailID {
-            guard !history.contains(emptyTailID), unreadPreviewEmoji(for: task, in: tree) == nil else { return nil }
+            if history.contains(emptyTailID) { return "tail-already-captured" }
+            if unreadPreviewEmoji(for: task, in: tree) != nil { return "emoji-preview-readable" }
         } else {
-            guard visible.messages.last?.sender != .service else { return nil }
+            if visible.messages.last?.sender == .service { return "last-visible-message-is-service" }
         }
-        return uid
+        if (try? PDDAXControlSelection.transferConversationTrigger(in: tree.nodes)) == nil { return "transfer-control-unavailable" }
+        return nil
     }
 
     private func discoveryFromInbox(_ entry: PDDVerifiedCaptureInbox.Entry) -> AutoReplyDiscovery {
@@ -375,7 +419,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                 return row.visibleLabel == candidate.nickname
             }
             do {
-                tree = try await readAfterOfficialSelection(row, matches: match)
+                tree = try await readAfterSelection(row, matches: match)
                 activeEscalation = match(tree) ? PDDOfficialEscalation.verified(in: tree) : nil
                 if let verified = activeEscalation {
                     officialEscalations.append(verified)
@@ -412,6 +456,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         recordFirstObservedMessages(in: tree)
         try refreshVisibleConversations(in: tree)
         var tasks = try discoveryStore.load()
+        defer { captureTimeoutNeedsReview = tasks.contains(where: \.timeoutNeedsReview) }
         let originalTasks = tasks
         if !restoredPendingDiscovery {
             restoredPendingDiscovery = true
@@ -476,8 +521,11 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             if let index = tasks.firstIndex(where: { $0.id == id }) {
                 if let previous = tasks[index].signalSignature,
                    previous != signature || old?.active == false {
+                    tasks[index].signalRevision = (tasks[index].signalRevision ?? 0) + 1
                     tasks[index].attempts = 0
                     tasks[index].nextAttemptAt = now()
+                    tasks[index].reopenedStalePane = nil
+                    tasks[index].resetTimeoutChecks()
                 }
                 tasks[index].signalKey = key
                 tasks[index].signalSignature = signature
@@ -498,8 +546,24 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         let savedByUID = Dictionary(uniqueKeysWithValues: saved.map { ($0.uid, $0) })
         let previousSignals = Dictionary(uniqueKeysWithValues: originalTasks.map { ($0.id, $0.signalSignature) })
         let discoveryTime = now()
+        let reviewingTimeouts = tasks.indices.filter {
+            tasks[$0].timeoutNeedsReview && tasks[$0].isOverdueForHandoff(at: discoveryTime)
+        }
+        let activeTimeoutRow = reviewingTimeouts.isEmpty ? nil : try PDDAXControlSelection.currentConversationRow(in: tree.nodes)
+        let activeTimeoutEvidence = reviewingTimeouts.isEmpty ? nil : PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot).fingerprint
+        for index in reviewingTimeouts {
+            let task = tasks[index]
+            guard let row = pendingRow(task, in: rows) else { continue }
+            let stableRowReturned = task.timeoutRowWasMissing == true && task.locator.normalizedIdentifier != nil
+            let verifiedPaneChanged = activeTimeoutRow?.rowID == row.rowID
+                && task.timeoutEvidence != activeTimeoutEvidence
+                && ((try? timeoutTargetUID(task: task, in: tree)) ?? nil) != nil
+            if stableRowReturned || verifiedPaneChanged { tasks[index].resetTimeoutChecks() }
+        }
+        if tasks != originalTasks { try discoveryStore.save(tasks) }
         let deadlineChecks = tasks.filter {
-            $0.timeoutHandoffCheckedAt == nil && $0.isOverdueForHandoff(at: discoveryTime)
+            $0.isOverdueForHandoff(at: discoveryTime)
+                && ($0.nextTimeoutCheckAt ?? .distantPast) <= discoveryTime
         }
         let deadlineIDs = Set(deadlineChecks.map(\.id))
         for pending in deadlineChecks + tasks.filter({ !deadlineIDs.contains($0.id) && $0.nextAttemptAt <= discoveryTime })
@@ -515,7 +579,10 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                 continue
             }
             guard var row = pendingRow(pending, in: rows) else {
-                if deadlineIDs.contains(pending.id) { tasks[index].timeoutHandoffCheckedAt = now() }
+                if deadlineIDs.contains(pending.id) {
+                    tasks[index].timeoutRowWasMissing = true
+                    deferTimeoutCheck(&tasks[index], reason: "original-row-unavailable")
+                }
                 if pending.nextAttemptAt <= discoveryTime { tasks[index].nextAttemptAt = now().addingTimeInterval(15) }
                 try discoveryStore.save(tasks)
                 continue
@@ -524,10 +591,14 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             task.previewTexts = discoveryRowTexts(row.rowID, tree: tree)
             let age = now().timeIntervalSince(task.firstSeenAt)
             let firstAttempt = task.attempts == 0
-            if task.isOverdueForHandoff(at: discoveryTime) { task.timeoutHandoffCheckedAt = now() }
+            let checkingTimeout = deadlineIDs.contains(task.id)
+            if checkingTimeout, task.timeoutRowWasMissing == true {
+                task.timeoutRowWasMissing = false
+                task.timeoutProofEpoch = (task.timeoutProofEpoch ?? 0) + 1
+            }
             if task.nextAttemptAt <= discoveryTime {
                 task.attempts += 1
-                let retryDelays: [TimeInterval] = [2, 4, 8, 15, 60, 180]
+                let retryDelays: [TimeInterval] = [2, 4, 8, 15, 30, 30]
                 task.nextAttemptAt = retryDelays.indices.contains(task.attempts - 1)
                     ? now().addingTimeInterval(retryDelays[task.attempts - 1]) : .distantFuture
             }
@@ -552,53 +623,107 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                     recordFirstObservedMessages(in: tree)
                     try refreshVisibleConversations(in: tree)
                     let freshRows = (try? PDDAXControlSelection.conversationRows(in: tree.nodes)) ?? []
-                    guard let fresh = pendingRow(task, in: freshRows) else { return [] }
+                    guard let fresh = pendingRow(task, in: freshRows) else {
+                        if checkingTimeout {
+                            tasks[tasks.count - 1].timeoutRowWasMissing = true
+                            deferTimeoutCheck(&tasks[tasks.count - 1], reason: "original-row-unavailable-after-refresh")
+                            try discoveryStore.save(tasks)
+                        }
+                        return []
+                    }
                     row = fresh
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
+                    if checkingTimeout {
+                        deferTimeoutCheck(&tasks[tasks.count - 1], reason: "ax-resample-failed")
+                        try discoveryStore.save(tasks)
+                    }
                     discoveryLog("discovery-AX-resample-deferred", detail: "task=\(task.id) \(error.localizedDescription)")
                     return []
                 }
             }
             let active = try? PDDAXControlSelection.currentConversationRow(in: tree.nodes)
-            let reselect = firstAttempt || active?.rowID != row.rowID
+            let staleReadablePane = !firstAttempt && active?.rowID == row.rowID
+                && task.reopenedStalePane != true && PDDAXCaptureSurface.hasReadableMessages(in: tree)
+                && (try? discoverySelectionReady(task: task, tree: tree)) == false
+            let reselect = firstAttempt || active?.rowID != row.rowID || staleReadablePane
+            var previousPaneIDs = task.previousPaneIDs ?? []
             if reselect {
+                if active?.rowID != row.rowID {
+                    let previous = customerIDs(in: tree)
+                    let expected = try identities.canonicalUID(task.resolvedUID
+                        ?? identities.owner(stableID: task.locator.normalizedIdentifier)
+                        ?? PDDConversationKey.make(locator: task.locator))
+                    // A previous pane already independently proven to be the
+                    // intended thread is usable once its row is also selected.
+                    previousPaneIDs = (try? identities.owner(messageIDs: previous)) == expected ? [] : previous
+                    tasks[tasks.count - 1].previousPaneIDs = previousPaneIDs
+                }
+                if staleReadablePane {
+                    tasks[tasks.count - 1].reopenedStalePane = true
+                }
                 task.lastSelectionAt = now()
                 tasks[tasks.count - 1].lastSelectionAt = now()
                 try discoveryStore.save(tasks)
-                row = try pressConversationRow(row)
-                discoveryLog("discovery-row-selected", detail: "task=\(task.id) attempt=\(task.attempts) age=\(Int(age))s")
-                // Keep ownership while AX catches up; readiness, not a fixed sleep,
-                // ends the probe. The budget bounds one customer's UI occupancy.
-                let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
-                repeat {
-                    try Task.checkCancellation()
-                    tree = try backend.readSemanticTree()
-                    recordFirstObservedMessages(in: tree)
-                    if try discoverySelectionReady(task: task, tree: tree) { break }
-                    if ContinuousClock.now >= deadline { break }
-                    try await Task.sleep(nanoseconds: 120_000_000)
-                } while true
-                try refreshVisibleConversations(in: tree)
+                do {
+                    row = try pressConversationRow(row)
+                    discoveryLog("discovery-row-selected", detail: "task=\(task.id) attempt=\(task.attempts) age=\(Int(age))s")
+                    let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
+                    repeat {
+                        try Task.checkCancellation()
+                        tree = try backend.readSemanticTree()
+                        recordFirstObservedMessages(in: tree)
+                        if try discoverySelectionReady(task: task, tree: tree, excluding: previousPaneIDs) { break }
+                        if ContinuousClock.now >= deadline { break }
+                        try await Task.sleep(nanoseconds: 120_000_000)
+                    } while true
+                    try refreshVisibleConversations(in: tree)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if checkingTimeout {
+                        deferTimeoutCheck(&tasks[tasks.count - 1], reason: "selection-or-pane-read-failed")
+                        try discoveryStore.save(tasks)
+                    }
+                    throw error
+                }
             }
             let current = try refreshedLocator(in: tree)
             let locator = current ?? PDDConversationLocator(domIdentifier: row.domIdentifier, nickname: row.visibleLabel)
-            if task.isOverdueForHandoff(at: now()) {
-                if let uid = try? timeoutHandoffUID(task: task, in: tree) {
-                    timeoutHandoff = .init(taskID: task.id, uid: uid)
+            if checkingTimeout {
+                let target = try? timeoutTargetUID(task: task, in: tree)
+                if previousPaneIDs.isDisjoint(with: customerIDs(in: tree)),
+                   let uid = try? timeoutHandoffUID(task: task, in: tree) {
+                    timeoutHandoff = .init(taskID: task.id, uid: uid, locator: task.locator,
+                        evidence: "\(task.timeoutProofEpoch ?? 0):" + PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot).fingerprint,
+                        signalKey: task.signalKey, signalSignature: task.signalSignature, signalRevision: task.signalRevision)
+                    tasks[tasks.count - 1].nextTimeoutCheckAt = now().addingTimeInterval(15)
+                    try discoveryStore.save(tasks)
                     return []
                 }
-                if pending.timeoutHandoffCheckedAt == nil {
-                    discoveryLog("discovery-timeout-handoff-deferred",
-                        detail: "task=\(task.id) age=\(Int(age))s; verified transfer target unavailable")
+                tasks[tasks.count - 1].timeoutRowWasMissing = false
+                tasks[tasks.count - 1].timeoutEvidence = PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot).fingerprint
+                let reason = !previousPaneIDs.isDisjoint(with: customerIDs(in: tree))
+                    ? "previous-pane-still-visible" : (try timeoutBlocker(task: task, target: target, tree: tree) ?? "transfer-recheck-required")
+                if ["new-readable-customer-message", "emoji-preview-readable", "incoming-handoff-readable"].contains(reason) {
+                    tasks[tasks.count - 1].nextTimeoutCheckAt = now().addingTimeInterval(15)
+                } else {
+                    deferTimeoutCheck(&tasks[tasks.count - 1], reason: reason)
                 }
+                try discoveryStore.save(tasks)
             }
-            if !(try discoverySelectionReady(task: task, tree: tree)) {
-                recordCaptureDiagnostic("selected-pane-mismatch", task: task, tree: tree)
+            if !(try discoverySelectionReady(task: task, tree: tree, excluding: previousPaneIDs)) {
+                let owners = try identities.evidenceOwners(messageIDs: customerIDs(in: tree), stableID: nil,
+                    boundary: PDDAXIncomingTransfer.incomingRecord(in: tree.rootSnapshot)?.identityBoundaryKey)
+                recordCaptureDiagnostic(owners.count > 1 ? "conflicting-owner-evidence" : "selected-pane-mismatch",
+                    task: task, tree: tree)
                 noteSettling(key: task.id.uuidString, label: task.locator.nickname)
                 discoveryLog("discovery-selected-chat-loading", detail: "task=\(task.id) expected=\(task.locator.nickname) observed=\(current?.nickname ?? "unknown") messages=\(customerIDs(in: tree).count); readiness not confirmed; task retained")
                 return []
             }
             let expected = try task.resolvedUID.map { try identities.canonicalUID($0) }
+            tasks[tasks.count - 1].previousPaneIDs = nil
             if let expected, let owner = verifiedActiveOwner(in: tree, locator: locator), owner != expected {
                 let cardID = isAllowed(owner) ? try await verifiedOpenProductCard(uid: owner, locator: locator, in: tree) : nil
                 let fresh = isAllowed(owner) && (cardID != nil || hasNewVisibleCustomer(uid: owner, in: tree))
@@ -645,8 +770,11 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             settlingAttention.remove(task.id.uuidString)
             unresolvedSnapshots.removeValue(forKey: task.id.uuidString)
             let recoveredEmoji = unreadPreviewEmoji(for: task, in: tree)
+            let unreadPreviewTexts = task.requiresUnreadCapture && task.signalKey?.hasSuffix(":unread") == true
+                ? Set(discoveryRowTexts(row.rowID, tree: tree, previewOnly: true)).intersection(task.previewTexts ?? [])
+                : []
             try stageVerifiedCapture(uid: uid, locator: locator, tree: tree,
-                unread: task.requiresUnreadCapture, recoveredEmoji: recoveredEmoji)
+                unread: task.requiresUnreadCapture, recoveredEmoji: recoveredEmoji, unreadPreviewTexts: unreadPreviewTexts)
             rememberLocator(locator, uid: uid)
             if task.requiresUnreadCapture { unreadUIDs.insert(uid) }
             if let legacyUID, task.requiresUnreadCapture {
@@ -702,6 +830,12 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             return [.init(uid: uid, hasUnreadEvidence: false, hasUncapturedCustomerMessages: fresh)]
         }
         return []
+    }
+
+    private func deferTimeoutCheck(_ task: inout PDDPendingDiscovery, reason: String) {
+        task.deferTimeoutCheck(at: now())
+        discoveryLog(task.timeoutNeedsReview ? "discovery-timeout-needs-review" : "discovery-timeout-handoff-deferred",
+            uid: task.resolvedUID, detail: "task=\(task.id) check=\(task.timeoutChecks ?? 0) reason=\(reason)")
     }
 
     private func flagOfficialReview(locator: PDDConversationLocator, detail: String) {
@@ -774,6 +908,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             try signalStore.finish(task, at: now())
         }
         try discoveryStore.save(retained)
+        captureTimeoutNeedsReview = retained.contains(where: \.timeoutNeedsReview)
         for task in tasks where !retained.contains(where: { $0.id == task.id }) {
             settlingSince.removeValue(forKey: task.id.uuidString)
             settlingAttention.remove(task.id.uuidString)
@@ -827,25 +962,44 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         }
     }
 
-    private func discoverySelectionReady(task: PDDPendingDiscovery, tree: PDDAXSemanticTree) throws -> Bool {
+    private func discoverySelectionReady(task: PDDPendingDiscovery, tree: PDDAXSemanticTree,
+                                         excluding previousPaneIDs: Set<String> = []) throws -> Bool {
+        guard rowAndPaneLabelsAgree(in: tree) else { return false }
         if let current = try refreshedLocator(in: tree), !pendingLocatorMatches(task.locator, current) { return false }
         if let semantic = try PDDAXControlSelection.currentConversationRow(in: tree.nodes),
            !pendingLocatorMatches(task.locator, .init(domIdentifier: semantic.domIdentifier, nickname: semantic.visibleLabel)) { return false }
         // Selected CSS can update before the message pane. Old messages belonging
         // to a different known customer must not be rebound to the new selection.
-        if let owner = try? knownConversationUID(in: tree),
+        let actual = customerIDs(in: tree)
+        guard previousPaneIDs.isDisjoint(with: actual) else { return false }
+        let owners = try identities.evidenceOwners(messageIDs: actual, stableID: nil,
+            boundary: PDDAXIncomingTransfer.incomingRecord(in: tree.rootSnapshot)?.identityBoundaryKey)
+        if owners.count > 1 { return false }
+        if let owner = owners.first,
            let prior = conversationLocatorsByUID[owner],
-           !pendingLocatorMatches(task.locator, prior) { return false }
+           !pendingLocatorMatches(task.locator, prior) {
+            let expected = try identities.canonicalUID(task.resolvedUID ?? PDDConversationKey.make(locator: task.locator))
+            let anchors = try identities.anchors(uid: expected)
+            guard expected == owner, !actual.isDisjoint(with: anchors),
+                  selectedPendingRow(task, in: tree) != nil else { return false }
+        }
         return PDDAXCaptureSurface.hasReadableMessages(in: tree)
             || (isReadableChatSurface(tree) && PDDChatParser.emptyCustomerTailID(in: tree.rootSnapshot) != nil)
             || PDDAXIncomingTransfer.unansweredHandoff(in: tree.rootSnapshot) != nil
             || PDDCustomerIdentity.resolve(from: tree.rootSnapshot) != nil
     }
 
+    private func rowAndPaneLabelsAgree(in tree: PDDAXSemanticTree) -> Bool {
+        guard let row = try? refreshedLocator(in: tree),
+              let header = PDDConversationSnapshotLocator.paneNickname(in: tree.rootSnapshot) else { return true }
+        return row.couldBeSameDisplayedCustomer(as: .init(nickname: header))
+    }
+
     private func stageVerifiedCapture(uid: String, locator: PDDConversationLocator,
                                       tree: PDDAXSemanticTree, unread: Bool,
                                       recoveredEmoji: PDDChatMessage? = nil,
-                                      firstVerifiedProductCardID: String? = nil) throws {
+                                      firstVerifiedProductCardID: String? = nil,
+                                      unreadPreviewTexts: Set<String> = []) throws {
         let evidence = PDDAXVisibleMessageEvidence.extract(root: tree.rootSnapshot, capturedAt: now())
         guard PDDAXCaptureSurface.hasReadableMessages(in: tree)
             || recoveredEmoji != nil
@@ -856,9 +1010,33 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             || recipientVerificationReason(uid: uid, expectedCustomerMessageIDs: customerIDs(in: tree), in: tree) != nil else { return }
         var messages = evidence.messages
         if let recoveredEmoji { messages.append(recoveredEmoji) }
+        let matchingPreview = messages.filter { message in
+            message.sender == .customer
+                && unreadPreviewTexts.contains(message.content.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        var verifiedUnreadID = recoveredEmoji?.id
+        if verifiedUnreadID == nil, matchingPreview.count == 1, let match = matchingPreview.first,
+           messages.last?.id == match.id {
+            if match.kind != .image && match.kind != .video {
+                let image = messages.dropLast().last
+                if let image, image.sender == .customer, image.kind == .image,
+                   PDDChatParser.imageCaptionID(imageID: image.id, caption: match.content) == match.id {
+                    verifiedUnreadID = image.id
+                } else {
+                    verifiedUnreadID = match.id
+                }
+            } else if let marker = PDDChatParser.nativeMessageMilliseconds(match.id),
+                      let service = messages.last(where: { $0.sender == .service }),
+                      let serviceMarker = PDDChatParser.nativeMessageMilliseconds(service.id),
+                      serviceMarker < marker {
+                // A generic media label can match an old thumbnail while the new
+                // message is loading. Require an accompanying native turn boundary.
+                verifiedUnreadID = match.id
+            }
+        }
         try captureInbox.stage(uid: uid, locator: locator, messages: messages,
             snapshot: tree.rootSnapshot, unread: unread, at: now(),
-            firstVerifiedProductCardID: firstVerifiedProductCardID)
+            firstVerifiedProductCardID: firstVerifiedProductCardID, verifiedUnreadMessageID: verifiedUnreadID)
         if let recoveredEmoji {
             discoveryLog("discovery-emoji-preview-captured", uid: uid, detail: "message_id=\(recoveredEmoji.id)")
         }
@@ -996,7 +1174,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                 if !observation.previousPaneStillVisible,
                    let reason = recipientVerificationReason(uid: uid, expectedCustomerMessageIDs: expectedCustomerMessageIDs, in: tree),
                    isReadableChatSurface(tree) {
-                    logRecipientVerification(uid: uid, reason: reason, tree: tree)
+                    logRecipientVerification(uid: uid, reason: reason, tree: tree, afterSelection: true)
                     return tree
                 }
             }
@@ -1034,7 +1212,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                 }
                 if let reason = recipientVerificationReason(uid: uid, expectedCustomerMessageIDs: expectedCustomerMessageIDs, in: tree),
                    isReadableChatSurface(tree) {
-                    logRecipientVerification(uid: uid, reason: reason, tree: tree)
+                    logRecipientVerification(uid: uid, reason: reason, tree: tree, afterSelection: true)
                     if let refreshed = selected.domIdentifier,
                        refreshed != locator.domIdentifier {
                         conversationLocatorsByUID[uid]?.domIdentifier = refreshed
@@ -1134,7 +1312,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             try Task.checkCancellation()
             let proof = recipientVerificationReason(uid: uid, expectedCustomerMessageIDs: expected, in: tree)
             let currentUID = PDDCustomerIdentity.resolve(from: tree.rootSnapshot)
-            let showsPreviousPane = previousProof == nil && proof != "ax-customer-message-id" && (
+            let showsPreviousPane = previousProof == nil && (
                 !previousIDs.isDisjoint(with: customerIDs(in: tree))
                 || (previousUID != nil && previousUID == currentUID && currentUID != uid)
             )
@@ -1176,12 +1354,15 @@ final class PDDAXConversationDriver: PDDConversationOpening {
 
     func recipientVerificationReason(uid: String, expectedCustomerMessageIDs: Set<String>,
                                      in tree: PDDAXSemanticTree) -> String? {
+        guard rowAndPaneLabelsAgree(in: tree) else { return nil }
         let aliases = (provisionalReceiptsByUID[uid] ?? []).filter {
             expectedCustomerMessageIDs.contains($0.provisionalMessageID)
         }.compactMap(\.absorbedAXMessageID)
         let actual = customerIDs(in: tree)
         let record = PDDAXIncomingTransfer.incomingRecord(in: tree.rootSnapshot)
         do {
+            if let selectedID = try refreshedLocator(in: tree)?.normalizedIdentifier,
+               let owner = try identities.owner(stableID: selectedID), owner != uid { return nil }
             if let owner = try identities.owner(messageIDs: actual, boundary: record?.identityBoundaryKey), owner != uid { return nil }
             if let owner = try identities.owner(boundary: record?.identityBoundaryKey), owner == uid,
                record?.identityBoundaryKey != nil, isReadableChatSurface(tree) { return "ax-incoming-transfer-identity" }
@@ -1191,9 +1372,11 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             expectedAXMessageIDs: expectedCustomerMessageIDs.union(aliases).union(known), tree: tree)
     }
 
-    private func logRecipientVerification(uid: String, reason: String, tree: PDDAXSemanticTree) {
+    private func logRecipientVerification(uid: String, reason: String, tree: PDDAXSemanticTree, afterSelection: Bool = false) {
         if let current = try? refreshedLocator(in: tree),
-           ["ax-customer-message-id", "ax-incoming-transfer-identity", "ax-conversation-id"].contains(reason)
+           rowAndPaneLabelsAgree(in: tree),
+           reason == "ax-conversation-id"
+                || (afterSelection && ["ax-customer-message-id", "ax-incoming-transfer-identity"].contains(reason))
                 || current.normalizedNickname == conversationLocatorsByUID[uid]?.normalizedNickname {
             rememberLocator(current, uid: uid)
         }
@@ -1306,9 +1489,10 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     /// tree only; it never opens a conversation, generates, or sends a message.
     func reconcileVisibleIdentity(in tree: PDDAXSemanticTree) throws {
         recordCaptureDiagnostic("visible-read-check", task: nil, tree: tree)
-        guard let uid = try knownConversationUID(in: tree),
-              let locator = try refreshedLocator(in: tree) else { return }
-        rememberLocator(locator, uid: uid)
+        guard rowAndPaneLabelsAgree(in: tree), let uid = try knownConversationUID(in: tree) else { return }
+        logRecipientVerification(uid: uid,
+            reason: PDDAXRecipientVerification.reason(uid: uid, locator: conversationLocatorsByUID[uid], tree: tree) ?? "",
+            tree: tree)
     }
 
     private func noteSettling(key: String, label: String) {
@@ -1324,17 +1508,17 @@ final class PDDAXConversationDriver: PDDConversationOpening {
         }
     }
 
-    private func knownConversationUID(in tree: PDDAXSemanticTree) throws -> String? {
+    private func knownConversationUID(in tree: PDDAXSemanticTree, readOnly: Bool = false) throws -> String? {
         let actual = customerIDs(in: tree)
         let record = PDDAXIncomingTransfer.incomingRecord(in: tree.rootSnapshot)
         let stable = try refreshedLocator(in: tree)?.normalizedIdentifier
         do {
             if let owner = try identities.owner(messageIDs: actual, stableID: stable, boundary: record?.identityBoundaryKey) {
-                try persistVerifiedRepairHistory(uid: owner, actual: actual, tree: tree)
+                if !readOnly { try persistVerifiedRepairHistory(uid: owner, actual: actual, tree: tree) }
                 return owner
             }
         } catch PDDConversationIdentityStore.IdentityError.conflictingEvidence {
-            guard hasSingleActiveChat(tree),
+            guard !readOnly, hasSingleActiveChat(tree),
                   let repair = try identities.reconcileVerifiedThread(messageIDs: actual, stableID: stable,
                     boundary: record?.identityBoundaryKey) else { throw PDDConversationIdentityStore.IdentityError.conflictingEvidence }
             try persistVerifiedRepairHistory(uid: repair.canonicalUID, actual: actual, tree: tree)
@@ -1362,7 +1546,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     }
 
     private func hasSingleActiveChat(_ tree: PDDAXSemanticTree) -> Bool {
-        guard isReadableChatSurface(tree) else { return false }
+        guard isReadableChatSurface(tree), rowAndPaneLabelsAgree(in: tree) else { return false }
         let semantic = ((try? PDDAXControlSelection.conversationRows(in: tree.nodes)) ?? []).filter { row in
             tree.nodes.contains { $0.id == row.rowID && $0.domClasses.contains { $0 == "active" || $0.contains("selected") } }
         }.count
@@ -1397,7 +1581,8 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             node.domClasses.contains { $0.lowercased().contains("chat-item-box") }
         } && locators.isEmpty
         guard !hasUnparsedRows else { latestVisibleConversations = nil; return }
-        if let uid = try? knownConversationUID(in: tree), let known = conversationLocatorsByUID[uid], !locators.contains(known) {
+        if let uid = try? knownConversationUID(in: tree, readOnly: true),
+           let known = conversationLocatorsByUID[uid], !locators.contains(known) {
             locators.append(known)
         }
         latestVisibleConversations = locators
@@ -1452,14 +1637,22 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     }
 
     /// Preserve messages seen during a send before the UI can clear unread state.
-    func observeSendSnapshot(uid: String, root: AXNodeSnapshot) throws {
+    func observeSendSnapshot(uid: String, root: AXNodeSnapshot, expectedCustomerMessageIDs: Set<String>) throws {
         let evidence = PDDAXVisibleMessageEvidence.extract(root: root)
         guard evidence.isStructurallyValid else { return }
         if let owner = try identities.owner(messageIDs: Set(evidence.messages.filter { $0.sender == .customer }.map(\.id))), owner != uid {
             throw PDDAXConversationDriverError.identityRedirect(uid, owner)
         }
         let known = Set(try chatStore.loadAXFirst(uid: uid).map(\.id))
-        let newIDs = Set(evidence.messages.filter { $0.sender == .customer && !known.contains($0.id) }.map(\.id))
+        var newIDs = Set(evidence.messages.filter { $0.sender == .customer && !known.contains($0.id) }.map(\.id))
+        if let boundary = expectedCustomerMessageIDs.compactMap(PDDChatParser.nativeMessageMilliseconds).max() {
+            let events = AutoReplyTimeline.customerEvents(from: evidence.messages)
+            if !AutoReplyTimeline.lateHistoryIDs(in: newIDs, among: events, before: boundary).isEmpty {
+                let unread = try pendingInboxEntries(includeReceiptRecovery: true, matchingUIDs: [uid])
+                    .first?.verifiedUnreadMessageIDs ?? []
+                newIDs.subtract(AutoReplyTimeline.lateHistoryIDs(in: newIDs, among: events, before: boundary, preserving: unread))
+            }
+        }
         _ = try chatStore.mergeAXFirst(uid: uid, messages: evidence.messages)
         try CustomerMessageReceipts(root: chatStore.rootDirectory)
             .observe(uid: uid, messages: evidence.messages, actionableIDs: newIDs)
@@ -1522,26 +1715,39 @@ final class PDDAXConversationDriver: PDDConversationOpening {
     }
 
     private func stagedBatch(_ entry: PDDVerifiedCaptureInbox.Entry, after cursor: AutoReplyCursor) throws -> FrozenCustomerBatch? {
+        let history = try chatStore.loadAXFirst(uid: entry.uid)
         let combined = PDDVerifiedCaptureInbox.merging(
-            try chatStore.loadAXFirst(uid: entry.uid), entry.messages, preservingRecordedPayloads: true
+            history, entry.messages, preservingRecordedPayloads: true
         )
         let timeline = try AutoReplyTimeline.make(messages: combined)
         let prefix = Array(combined.prefix((combined.lastIndex { $0.sender == .service }).map { $0 + 1 } ?? 0))
         let serviceCursor = try AutoReplyTimeline.make(messages: prefix).cursor
-        if let start = verifiedProductCardCursor(entry, in: timeline, after: cursor) {
-            return try timeline.freeze(after: start)
-        }
-        let start = cursor == .empty
+        let start = verifiedProductCardCursor(entry, in: timeline, after: cursor) ?? (cursor == .empty
             ? (verifiedUnreadCursor(entry, in: timeline) ?? (baselinedUIDs.contains(entry.uid) ? cursor : serviceCursor))
-            : cursor
-        do { return try timeline.freeze(after: start) }
+            : cursor)
+        let batch: FrozenCustomerBatch?
+        do { batch = try timeline.freeze(after: start) }
         catch AutoReplyTimelineError.invalidPrefix {
             // Match capture's cursor recovery so earlier media is still included when required.
             guard let recovered = timeline.prefixCursor(at: min(start.count, serviceCursor.count)) else {
                 throw AutoReplyTimelineError.invalidPrefix
             }
-            return try timeline.freeze(after: recovered)
+            batch = try timeline.freeze(after: recovered)
         }
+        return try withoutLateHistory(batch, timeline: timeline, after: cursor, previousHistory: history, entry: entry)
+    }
+
+    private func withoutLateHistory(_ batch: FrozenCustomerBatch?, timeline: AutoReplyTimeline,
+                                    after cursor: AutoReplyCursor, previousHistory: [PDDChatMessage],
+                                    entry: PDDVerifiedCaptureInbox.Entry?) throws
+        -> FrozenCustomerBatch? {
+        guard let batch, batch.incomingHandoffKey == nil else { return batch }
+        var verified = entry?.verifiedUnreadMessageIDs ?? []
+        if let card = entry?.firstVerifiedProductCardID { verified.insert(card) }
+        let proof = timeline.validatesPrefix(cursor) ? timeline : try AutoReplyTimeline.make(messages: previousHistory)
+        guard let boundary = proof.nativeCustomerBoundary(after: cursor) else { return batch }
+        return try batch.excluding(AutoReplyTimeline.lateHistoryIDs(in: batch.customerMessageIDs,
+            among: timeline.events, before: boundary, preserving: verified))
     }
 
     private func verifiedUnreadCursor(
@@ -1728,7 +1934,7 @@ final class PDDAXConversationDriver: PDDConversationOpening {
             : []
         knownServiceIDsByUID[uid, default: []].formUnion(serviceIDs)
 
-        let batch: FrozenCustomerBatch?
+        var batch: FrozenCustomerBatch?
         if let handoff = PDDAXIncomingTransfer.unansweredHandoff(in: openedTree.rootSnapshot) {
             let beganBoundary = try await CustomerTransferPolicyStore.shared.beginIncomingHandoff(
                 root: chatStore.rootDirectory,
@@ -1786,6 +1992,14 @@ final class PDDAXConversationDriver: PDDConversationOpening {
                     throw AutoReplyTimelineError.invalidPrefix
                 }
                 batch = try timeline.freeze(after: recoveredCursor)
+            }
+        }
+        if onlyVideoMessageID == nil {
+            let unfiltered = batch?.customerMessageIDs ?? []
+            batch = try withoutLateHistory(batch, timeline: timeline, after: cursor, previousHistory: existingAXFirst, entry: staged)
+            let skipped = unfiltered.subtracting(batch?.customerMessageIDs ?? [])
+            if !skipped.isEmpty {
+                discoveryLog("capture-late-history-context-only", uid: uid, detail: "message_ids=\(skipped.sorted().joined(separator: ","))")
             }
         }
         unreadUIDs.remove(uid)

@@ -50,6 +50,16 @@ struct PDDConversationDiagnostic: Equatable, Sendable {
 }
 
 enum PDDConversationSnapshotLocator {
+    static func paneNickname(in root: AXNodeSnapshot) -> String? {
+        let headers = flattened(root).filter { $0.domClasses.contains("chatWindowHeader") }
+        guard headers.count == 1, let header = headers.first,
+              let nameBox = flattened(header).first(where: { $0.domClasses.contains("header-box") }) else { return nil }
+        return flattened(nameBox).lazy.filter { $0.role == "AXStaticText" }
+            .compactMap { $0.attribute(named: "AXValue") ?? $0.attribute(named: "AXTitle") }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+    }
+
     static func current(in root: AXNodeSnapshot) -> PDDConversationLocator? {
         let allNodes = flattened(root)
         let activeRows = allNodes.filter { node in

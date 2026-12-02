@@ -75,7 +75,13 @@ final class PDDAXConversationDriverTests: XCTestCase {
     }
     func testDiscoveryRotatesPastBrokenFirstUnreadConversation() async throws {
         let controls = usableChatTree()
-        let tree = PDDAXSemanticTree(rootSnapshot: .init(role: "AXWindow", children: [customer("healthy-question")]), nodes: controls.nodes)
+        let rows = [
+            semantic(1, role: "AXGroup", classes: ["chat-list-box"]),
+            semantic(2, parent: 1, role: "AXRow", value: "broken", actions: ["AXPress"]),
+            semantic(4, parent: 1, role: "AXRow", value: "healthy", classes: ["active"], actions: ["AXPress"])
+        ]
+        let tree = PDDAXSemanticTree(rootSnapshot: .init(role: "AXWindow", children: [customer("healthy-question")]),
+            nodes: rows + controls.nodes)
         let backend = FakePDDAXBackend(trees: [tree, tree, tree])
         backend.failedPressIDs = [.init(rawValue: 2)]
         let unread = FakePDDUnreadEvidence(rows: [
@@ -157,7 +163,8 @@ final class PDDAXConversationDriverTests: XCTestCase {
         链接：https://mobile.yangkeduo.com/goods.html?goods_id=3956183219
         """
         XCTAssertEqual(capture.batch?.events.first?.content, expected)
-        let outbox = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: UUID(), capture: capture)
+        let outbox = try PinduoduoV2RequestBuilder(rootDirectory: root, now: { clock.addingTimeInterval(600) })
+            .freeze(localJobID: UUID(), capture: capture)
         let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: outbox.requestJSON)
         XCTAssertEqual(request.targetMessageIds, [cardID])
         XCTAssertEqual(request.messages.map(\.text), ["older", "reply", "context", expected])
@@ -210,7 +217,9 @@ final class PDDAXConversationDriverTests: XCTestCase {
         let original = PDDChatParser.parse(root: customer("old")).messages
         _ = try store.mergeAXFirst(uid: uid, messages: original)
         let driver = PDDAXConversationDriver(backend: FakePDDAXBackend(trees: []), chatStore: store, allowedUIDs: [uid])
-        try driver.observeSendSnapshot(uid: uid, root: AXNodeSnapshot(role: "AXWindow", children: [customer("old"), customer("new")]))
+        try driver.observeSendSnapshot(uid: uid,
+            root: AXNodeSnapshot(role: "AXWindow", children: [customer("old"), customer("new")]),
+            expectedCustomerMessageIDs: ["middlePanel_list_old"])
         XCTAssertEqual(try store.loadAXFirst(uid: uid).map(\.id), ["middlePanel_list_old", "middlePanel_list_new"])
         XCTAssertEqual(try CustomerMessageReceipts(root: root).awaitingSubmission()[uid], ["middlePanel_list_new"])
     }

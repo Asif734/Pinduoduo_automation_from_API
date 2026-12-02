@@ -89,7 +89,7 @@ final class PDDAXReplySenderTests: XCTestCase {
             composerReadValues: ["", reply, reply, ""], confirmedServiceText: reply)
         var observations: [String] = []
         let sender = PDDAXReplySender(backend: backend, opener: ReplyFakeOpener(backend: backend), pollIntervalNanoseconds: 0,
-            observeSnapshot: { _, snapshot in observations.append(snapshot.children[0].attribute(named: "AXValue") ?? "") })
+            observeSnapshot: { _, snapshot, _ in observations.append(snapshot.children[0].attribute(named: "AXValue") ?? "") })
         let result = try await sender.send(uid: uid, text: reply, expectedCustomerCursor: .empty)
         guard case .sent = result else { return XCTFail("Expected sent") }
         XCTAssertEqual(observations, ["initial", "new-before-send", "new-after-send"])

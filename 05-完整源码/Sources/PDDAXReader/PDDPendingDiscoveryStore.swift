@@ -1,8 +1,27 @@
 import Foundation
 
-struct PDDDiscoveryTimeoutHandoff: Equatable, Sendable {
+struct PDDDiscoveryTimeoutAlreadyResolved: LocalizedError {
+    var errorDescription: String? { "捕获超时任务已完成或已提交转移" }
+}
+
+struct PDDDiscoveryTimeoutHandoff: Codable, Equatable, Sendable {
     let taskID: UUID
     let uid: String
+    var locator: PDDConversationLocator? = nil
+    var evidence: String? = nil
+    var signalKey: String? = nil
+    var signalSignature: String? = nil
+    var signalRevision: Int? = nil
+
+    func isSameTrigger(as other: Self) -> Bool {
+        taskID == other.taskID && signalKey == other.signalKey && signalSignature == other.signalSignature
+            && signalRevision == other.signalRevision
+    }
+
+    func matchesTrigger(_ task: PDDPendingDiscovery) -> Bool {
+        task.id == taskID && task.signalKey == signalKey && task.signalSignature == signalSignature
+            && task.signalRevision == signalRevision
+    }
 }
 
 /// UI locators are retry hints, never proof of customer identity.
@@ -20,16 +39,42 @@ struct PDDPendingDiscovery: Codable, Equatable, Identifiable {
     var lastRefreshAt: Date?
     var signalKey: String? = nil
     var signalSignature: String? = nil
+    var signalRevision: Int? = nil
     var transferOnly: Bool? = nil
     var previewTexts: [String]? = nil
     var identityConflictAt: Date? = nil
     var timeoutHandoffCheckedAt: Date? = nil
     var timeoutHandoffAttemptedAt: Date? = nil
+    var timeoutChecks: Int? = nil
+    var nextTimeoutCheckAt: Date? = nil
+    var timeoutRowWasMissing: Bool? = nil
+    var timeoutEvidence: String? = nil
+    var timeoutProofEpoch: Int? = nil
+    var reopenedStalePane: Bool? = nil
+    var previousPaneIDs: Set<String>? = nil
 
     func isOverdueForHandoff(at date: Date) -> Bool {
         requiresUnreadCapture && transferOnly != true && identityConflictAt == nil
             && lastSelectionAt != nil && timeoutHandoffAttemptedAt == nil
             && date.timeIntervalSince(firstSeenAt) >= 60
+    }
+
+    var timeoutNeedsReview: Bool {
+        timeoutHandoffAttemptedAt != nil || (timeoutChecks ?? 0) >= 3
+    }
+
+    mutating func deferTimeoutCheck(at date: Date) {
+        let checks = (timeoutChecks ?? 0) + 1
+        timeoutChecks = checks
+        nextTimeoutCheckAt = checks < 3 ? date.addingTimeInterval(15) : .distantFuture
+    }
+
+    mutating func resetTimeoutChecks() {
+        timeoutChecks = nil
+        nextTimeoutCheckAt = nil
+        timeoutRowWasMissing = nil
+        timeoutEvidence = nil
+        timeoutProofEpoch = (timeoutProofEpoch ?? 0) + 1
     }
 
     init(locator: PDDConversationLocator, occurrence: Int, unread: Bool, at date: Date) {

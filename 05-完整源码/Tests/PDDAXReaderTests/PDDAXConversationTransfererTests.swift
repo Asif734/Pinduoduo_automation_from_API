@@ -291,34 +291,48 @@ final class PDDAXConversationTransfererTests: XCTestCase {
     }
 
     func testTimeoutTransferRechecksChatBeforeSubmittingTheHandoff() async throws {
-        let opening = chatTree()
+        let opening = handoffTree()
         let dialog = transferDialogTree()
         let backend = TransferBackendStub(tree: opening)
         let opener = TransferOpenerStub(tree: opening)
         let clicker = TransferClickerSpy()
         clicker.onClick = { point in
             if point == CGPoint(x: 835, y: 112) { backend.tree = dialog }
+            if point.y == 192 || point.y == 232 { backend.retainedElementWasReplaced = true }
         }
         var checkpoints = 0
-        var validations = 0
         let transferer = PDDAXConversationTransferer(backend: backend, opener: opener, clicker: clicker,
             menuSubmitter: clicker, sleep: { _ in })
         let lease = UIOperationLeaseRegistry().acquire(uid: "customer")
         do {
-            _ = try await transferer.transferDiscoveryTimeout(uid: "customer", lease: lease) { _ in
-                validations += 1
-                if validations == 3 { throw PDDTransferPrecommitError(detail: "chat changed") }
-            } beforeInvokingTransfer: {
-                checkpoints += 1
-            }
+            _ = try await transferer.transferDiscoveryTimeout(uid: "customer", excludedRecipients: [], lease: lease,
+                open: { opening }, matches: { _ in true }, confirmationMatches: { _ in true },
+                beforeSubmitting: { _ in checkpoints += 1 })
             XCTFail("A different chat must prevent final submission")
         } catch {
             XCTAssertTrue(error is PDDTransferPrecommitError)
         }
-        XCTAssertEqual(checkpoints, 1)
-        XCTAssertEqual(validations, 3)
+        XCTAssertEqual(checkpoints, 0)
         XCTAssertTrue(clicker.noReasonAnchors.isEmpty)
         XCTAssertTrue(opener.openedUIDs.isEmpty)
+    }
+
+    func testTimeoutWithoutBaselineTailRequiresAReceiptNewerThanCommit() async throws {
+        let submittedAt = Date(timeIntervalSince1970: 1_795_000_000)
+        let attempt = PDDReplyThenTransferAttempt(recipient: "客服乙", recipientIndex: 1,
+            priorNotices: [:], submittedAt: submittedAt, allowsTimestampConfirmation: true)
+        let backend = TransferBackendStub(tree: handoffTree())
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: backend.tree),
+            clicker: TransferClickerSpy(), sleep: { _ in })
+        let lease = UIOperationLeaseRegistry().acquire(uid: "customer")
+        let old = handoffTree(notices: [handoffNotice(id: "middlePanel_list_1794999999999")])
+        let fresh = handoffTree(notices: [handoffNotice(id: "middlePanel_list_1795000001000")])
+        let oldResult = try await transferer.verifyDiscoveryTimeout(uid: "customer", attempt: attempt, lease: lease,
+            open: { old }, matches: { _ in true })
+        guard case .ambiguous = oldResult else { return XCTFail("Old history cannot confirm a new click") }
+        let newResult = try await transferer.verifyDiscoveryTimeout(uid: "customer", attempt: attempt, lease: lease,
+            open: { fresh }, matches: { _ in true })
+        XCTAssertEqual(newResult, .confirmed(agentLabel: "客服乙"))
     }
 
     func testOpeningFailureIsBoundedAndSavesAXEvidenceWithoutSelectingRecipient() async throws {

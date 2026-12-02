@@ -38,6 +38,18 @@ struct FrozenCustomerBatch: Codable, Equatable, Sendable {
                                     kind: .text, content: "", displayTime: nil)
         ], targetCustomerJSONL: "")
     }
+
+    func excluding(_ messageIDs: Set<String>) throws -> Self? {
+        let retained = events.filter { !messageIDs.contains($0.messageID) }
+        guard retained.count != events.count else { return self }
+        guard !retained.isEmpty else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let jsonl = try retained.map { event in
+            String(decoding: try encoder.encode(event), as: UTF8.self)
+        }.joined(separator: "\n")
+        return Self(startCursor: startCursor, endCursor: endCursor, events: retained, targetCustomerJSONL: jsonl)
+    }
 }
 
 enum AutoReplyTimelineError: Error, Equatable {
@@ -52,8 +64,8 @@ struct AutoReplyTimeline: Equatable, Sendable {
     private let prefixCursors: [AutoReplyCursor]
     private let canonicalJSON: [String]
 
-    static func make(messages: [PDDChatMessage]) throws -> AutoReplyTimeline {
-        let events = messages.compactMap { message -> ActionableCustomerEvent? in
+    static func customerEvents(from messages: [PDDChatMessage]) -> [ActionableCustomerEvent] {
+        messages.compactMap { message -> ActionableCustomerEvent? in
             guard message.sender == .customer else { return nil }
             return ActionableCustomerEvent(
                 messageID: message.id,
@@ -62,6 +74,10 @@ struct AutoReplyTimeline: Equatable, Sendable {
                 displayTime: message.displayTime
             )
         }
+    }
+
+    static func make(messages: [PDDChatMessage]) throws -> AutoReplyTimeline {
+        let events = customerEvents(from: messages)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -112,5 +128,49 @@ struct AutoReplyTimeline: Equatable, Sendable {
     func prefixCursor(at count: Int) -> AutoReplyCursor? {
         guard count >= 0, count < prefixCursors.count else { return nil }
         return prefixCursors[count]
+    }
+
+    /// Only a verified prior customer event is an ordering boundary. A later service
+    /// bubble may be a delayed reply to an earlier turn and cannot establish one.
+    func nativeCustomerBoundary(after cursor: AutoReplyCursor) -> UInt64? {
+        guard validatesPrefix(cursor) else { return nil }
+        return events.prefix(cursor.count).compactMap {
+            PDDChatParser.nativeMessageMilliseconds($0.messageID)
+        }.max()
+    }
+
+    func lateHistoryIDs(in messageIDs: Set<String>, after cursor: AutoReplyCursor,
+                        preserving verifiedIDs: Set<String> = []) -> Set<String> {
+        guard let boundary = nativeCustomerBoundary(after: cursor) else { return [] }
+        return Self.lateHistoryIDs(in: messageIDs, among: events, before: boundary, preserving: verifiedIDs)
+    }
+
+    static func lateHistoryIDs(in messageIDs: Set<String>, among events: [ActionableCustomerEvent], before nativeBoundary: UInt64,
+                               preserving verifiedIDs: Set<String> = []) -> Set<String> {
+        let candidates = messageIDs.subtracting(verifiedIDs)
+        func isOlder(_ id: String) -> Bool {
+            PDDChatParser.nativeMessageMilliseconds(id).map { $0 < nativeBoundary } ?? false
+        }
+        let nativeHistory = Set(candidates.filter(isOlder))
+        let captions = Set(candidates.filter { $0.hasPrefix("pdd-image-caption-") })
+        guard !captions.isEmpty else { return nativeHistory }
+        let photos = Set(events.lazy.filter {
+            $0.kind == .image && !verifiedIDs.contains($0.messageID) && isOlder($0.messageID)
+        }.map(\.messageID))
+        let linkedCaptions = imageCaptionIDs(attachedTo: photos, in: events.filter {
+            captions.contains($0.messageID) || photos.contains($0.messageID)
+        })
+        return nativeHistory.union(linkedCaptions)
+    }
+
+    static func imageCaptionIDs(attachedTo imageIDs: Set<String>, in events: [ActionableCustomerEvent]) -> Set<String> {
+        guard !imageIDs.isEmpty else { return [] }
+        let images = events.filter { $0.kind == .image && imageIDs.contains($0.messageID) }
+        guard !images.isEmpty else { return [] }
+        return Set(events.filter { caption in
+            caption.messageID.hasPrefix("pdd-image-caption-") && images.contains {
+                PDDChatParser.imageCaptionID(imageID: $0.messageID, caption: caption.content) == caption.messageID
+            }
+        }.map(\.messageID))
     }
 }

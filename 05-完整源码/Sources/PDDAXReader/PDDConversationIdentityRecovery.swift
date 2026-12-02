@@ -30,10 +30,10 @@ enum PDDConversationIdentityRecovery {
         // job. Recover only its exact targets, not the entire older prefix.
         // Keep the validated cursor and sent receipts; neither proves that a
         // different pending target was delivered.
-        let events = timeline.events.enumerated().compactMap { index, event in
-            !covered.contains(event.messageID) && (index >= cursor.count || pending.contains(event.messageID))
-                ? event : nil
-        }
+        let suffixIDs = Set(timeline.events.dropFirst(cursor.count).map(\.messageID))
+        let eligible = suffixIDs.subtracting(timeline.lateHistoryIDs(in: suffixIDs, after: cursor))
+            .union(pending).subtracting(covered)
+        let events = timeline.events.filter { eligible.contains($0.messageID) }
         guard !events.isEmpty else { return nil }
         if history != original {
             guard try store.restoreAXFirstTextOrder(uid: canonicalUID, expected: original, restored: history) else { return nil }
