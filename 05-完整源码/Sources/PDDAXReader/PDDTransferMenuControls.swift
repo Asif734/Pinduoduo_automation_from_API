@@ -228,16 +228,9 @@ final class PDDLiveTransferMenuReader: PDDTransferMenuReading {
 
 @MainActor
 protocol PDDTransferMenuSubmitting: AnyObject {
-    func submit(uid: String, anchor: CGRect, lease: UIOperationLease) async throws
-    func submit(uid: String, anchor: CGRect, lease: UIOperationLease,
+    func submit(uid: String, lease: UIOperationLease,
+                recipientAnchor: (PDDAXSemanticTree) throws -> CGRect,
                 beforeSubmitting: (PDDAXSemanticTree) throws -> Void) async throws
-}
-
-extension PDDTransferMenuSubmitting {
-    func submit(uid: String, anchor: CGRect, lease: UIOperationLease,
-                beforeSubmitting: (PDDAXSemanticTree) throws -> Void) async throws {
-        throw PDDTransferPrecommitError(detail: "转移菜单无法记录提交意图")
-    }
 }
 
 @MainActor
@@ -256,18 +249,20 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
     }
 
     func submit(uid: String, anchor: CGRect, lease: UIOperationLease) async throws {
-        try await submit(uid: uid, anchor: anchor, lease: lease, beforeSubmitting: { _ in })
+        try await submit(uid: uid, lease: lease, recipientAnchor: { _ in anchor }, beforeSubmitting: { _ in })
     }
 
-    func submit(uid: String, anchor: CGRect, lease: UIOperationLease,
+    func submit(uid: String, lease: UIOperationLease,
+                recipientAnchor: (PDDAXSemanticTree) throws -> CGRect,
                 beforeSubmitting: (PDDAXSemanticTree) throws -> Void) async throws {
-        var selectedReason: CGRect?
+        var selectedReason: (frame: CGRect, anchor: CGRect)?
         for attempt in 1...4 {
             try lease.validate()
             let tree = try backend.readSemanticTree()
             guard PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else { return }
+            let anchor = try recipientAnchor(tree)
             if let row = PDDTransferMenuControls.combinedReasonRow(in: tree.nodes, anchor: anchor) {
-                selectedReason = row.frame
+                selectedReason = (row.frame, anchor)
                 log(uid: uid, step: "transfer-no-reason-row-ready", route: "AX-combined", rect: row.frame)
                 break
             }
@@ -275,17 +270,23 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
                 label: PDDTransferMenuControls.reason, anchor: anchor) {
                 try beforeSubmitting(tree)
                 try press(control, uid: uid, step: "transfer-no-reason-selected", lease: lease)
-                selectedReason = control.frame
+                selectedReason = (control.frame, anchor)
                 break
             }
             let lines = try await reader.controls(anchor: anchor)
             try lease.validate()
             let current = try backend.readSemanticTree()
             guard PDDAXControlSelection.isTransferDialogVisible(in: current.nodes) else { return }
+            let currentAnchor = try recipientAnchor(current)
+            guard currentAnchor == anchor else {
+                AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-stale-ocr",
+                    detail: "capture_anchor=\(anchor); current_anchor=\(currentAnchor)")
+                continue
+            }
             if let rect = PDDTransferMenuControls.reasonControl(in: lines, anchor: anchor) {
                 try beforeSubmitting(current)
                 try click(rect, uid: uid, step: "transfer-no-reason-selected", lease: lease)
-                selectedReason = rect
+                selectedReason = (rect, anchor)
                 break
             }
             saveLookupFailure(uid: uid, phase: "reason", attempt: attempt,
@@ -299,6 +300,7 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             let tree = try backend.readSemanticTree()
             // Some versions submit directly when the no-reason item is clicked.
             guard PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else { return }
+            let anchor = try recipientAnchor(tree)
             if let row = PDDTransferMenuControls.combinedReasonRow(in: tree.nodes, anchor: anchor),
                let send = PDDTransferMenuControls.combinedRowSend(in: tree.nodes, row: row) {
                 try beforeSubmitting(tree)
@@ -306,8 +308,9 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
                 return
             }
             let reasonFrame = PDDTransferMenuControls.axControl(in: tree.nodes,
-                label: PDDTransferMenuControls.reason, anchor: anchor)?.frame ?? selectedReason
-            if let control = PDDTransferMenuControls.axControl(in: tree.nodes,
+                label: PDDTransferMenuControls.reason, anchor: anchor)?.frame
+                ?? (selectedReason.anchor == anchor ? selectedReason.frame : nil)
+            if let reasonFrame, let control = PDDTransferMenuControls.axControl(in: tree.nodes,
                 label: "发送", anchor: anchor, reasonFrame: reasonFrame) {
                 try beforeSubmitting(tree)
                 try press(control, uid: uid, step: "transfer-final-send-clicked", lease: lease)
@@ -317,6 +320,12 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             try lease.validate()
             let current = try backend.readSemanticTree()
             guard PDDAXControlSelection.isTransferDialogVisible(in: current.nodes) else { return }
+            let currentAnchor = try recipientAnchor(current)
+            guard currentAnchor == anchor else {
+                AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-stale-ocr",
+                    detail: "capture_anchor=\(anchor); current_anchor=\(currentAnchor)")
+                continue
+            }
             let previousRow = PDDTransferMenuControls.combinedReasonRow(in: tree.nodes, anchor: anchor)
             let currentRow = PDDTransferMenuControls.combinedReasonRow(in: current.nodes, anchor: anchor)
             if let previousRow, previousRow.frame != currentRow?.frame {

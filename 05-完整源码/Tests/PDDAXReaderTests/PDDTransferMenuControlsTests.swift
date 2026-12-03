@@ -35,6 +35,30 @@ final class PDDTransferMenuControlsTests: XCTestCase {
         XCTAssertEqual(reader.calls, 2)
     }
 
+    func testRecipientMovementInvalidatesOCRForBothReasonAndSend() async throws {
+        let backend = MenuBackend(nodes: dialog)
+        let reader = MenuReader()
+        reader.results = [
+            menu(y: 600),
+            menu(y: 610),
+            menu(y: 620) + [line("发送", x: 1070, y: 620)],
+            menu(y: 630) + [line("发送", x: 1070, y: 630)]
+        ]
+        var current = anchor
+        reader.onRead = {
+            if reader.calls == 0 || reader.calls == 2 { current = current.offsetBy(dx: 0, dy: 10) }
+        }
+        let clicker = MenuClicker()
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: clicker,
+            reader: reader, sleep: { _ in })
+        var commits = 0
+        try await submitter.submit(uid: "customer", lease: lease(),
+            recipientAnchor: { _ in current }, beforeSubmitting: { _ in commits += 1 })
+        XCTAssertEqual(reader.calls, 4)
+        XCTAssertEqual(commits, 2)
+        XCTAssertEqual(clicker.points, [.init(x: 920, y: 620), .init(x: 1085, y: 640)])
+    }
+
     func testUnknownOrAmbiguousMenuDoesNotUseOldOffsets() async throws {
         let backend = MenuBackend(nodes: dialog)
         let reader = MenuReader()

@@ -301,11 +301,12 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             try await sleep(0.15)
 
             do {
-                try await menuSubmitter.submit(uid: uid, anchor: action.frame, lease: lease) { current in
+                try await menuSubmitter.submit(uid: uid, lease: lease, recipientAnchor: { current in
                     try checkLease(lease, uid: uid)
                     try verifyOpenDialog(current)
-                    try verifyTransferRecipient(action, in: current, matchesControl: matchesControl,
-                        currentAgent: agent, excluding: excludedRecipients)
+                    return try transferRecipientAnchor(action, in: current, matchesControl: matchesControl,
+                        currentAgent: agent, excluding: excludedRecipients, uid: uid)
+                }, beforeSubmitting: { current in
                     if let attempt {
                         if let observed = replyHandoffResult(uid: uid, attempt: attempt, in: current, allowRejection: true) {
                             throw PDDTransferResultObserved(result: observed)
@@ -319,7 +320,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                     try beforeSubmitting(checkpoint)
                     attempt = checkpoint
                     AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started", detail: action.agentLabel)
-                }
+                })
             } catch let signal as PDDTransferResultObserved {
                 return signal.result
             } catch {
@@ -495,6 +496,9 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         try lease.validate()
 
         if let expectedTargets { try verifyHostedTransferTargets(expectedTargets, in: tree) }
+        let originalID = PDDConversationSnapshotLocator.activeIdentifier(in: tree.rootSnapshot)
+        let originalLocator = PDDConversationSnapshotLocator.current(in: tree.rootSnapshot)
+        let originalAgent = PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot)
         var priorNotices = noticeCounts(in: tree.rootSnapshot)
 
         try beforeInvokingTransfer?()
@@ -507,19 +511,28 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         var attemptedLabels = Set<String>()
         while true {
             try lease.validate()
-            try verify?(tree)
-            let agent = PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot)
+            let agent = originalAgent ?? PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot)
             guard let dialog = PDDAXControlSelection.transferDialog(in: tree.nodes) else {
                 throw PDDTransferPrecommitError(detail: "无法验证转移弹窗")
             }
             let matchesDialog = try backend.bindElement(dialog.id)
             func verifyDialog(_ current: PDDAXSemanticTree) throws {
                 guard let dialog = PDDAXControlSelection.transferDialog(in: current.nodes),
-                      matchesDialog(dialog.id),
-                      PDDAXIncomingTransfer.currentAgent(in: current.rootSnapshot) == agent else {
-                    throw PDDTransferPrecommitError(detail: "原转移弹窗或客服账号已变化")
+                      matchesDialog(dialog.id) else {
+                    throw PDDTransferPrecommitError(detail: "原转移弹窗已关闭或变化")
                 }
-                try verify?(current)
+                if let agent, let liveAgent = PDDAXIncomingTransfer.currentAgent(in: current.rootSnapshot),
+                   !liveAgent.isEmpty, liveAgent != agent {
+                    throw PDDTransferPrecommitError(detail: "转移时登录客服账号变化")
+                }
+                if let originalID, let currentID = PDDConversationSnapshotLocator.activeIdentifier(in: current.rootSnapshot) {
+                    guard originalID == currentID else {
+                        throw PDDTransferPrecommitError(detail: "转移时切换了原会话")
+                    }
+                } else if let originalLocator, let currentLocator = PDDConversationSnapshotLocator.current(in: current.rootSnapshot),
+                          !originalLocator.couldBeSameDisplayedCustomer(as: currentLocator) {
+                    throw PDDTransferPrecommitError(detail: "转移时切换了原会话")
+                }
             }
             let (freshTree, actions) = try await findTransferActions(in: tree, uid: uid, lease: lease,
                 currentAgent: agent, excluding: attemptedLabels, verify: verifyDialog)
@@ -551,15 +564,16 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             try press(control, uid: uid, step: "transfer-recipient-clicked")
             try await sleep(0.15)
             try lease.validate()
-            if let verify { try verify(backend.readSemanticTree()) }
-            AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started", detail: action.agentLabel)
             do {
-                try await menuSubmitter.submit(uid: uid, anchor: action.frame, lease: lease) { current in
+                try await menuSubmitter.submit(uid: uid, lease: lease, recipientAnchor: { current in
                     try lease.validate()
                     try verifyDialog(current)
-                    try verifyTransferRecipient(action, in: current, matchesControl: matchesControl,
-                        currentAgent: agent)
-                }
+                    return try transferRecipientAnchor(action, in: current, matchesControl: matchesControl,
+                        currentAgent: agent, uid: uid)
+                }, beforeSubmitting: { _ in
+                    AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started",
+                        detail: action.agentLabel)
+                })
             } catch {
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-control-failed",
                     detail: "recipient=\(action.agentLabel) \(error.localizedDescription)")
@@ -702,23 +716,29 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         )
     }
 
-    private func verifyTransferRecipient(
+    private func transferRecipientAnchor(
         _ selected: PDDOrdinaryTransferAction<AXElementToken>, in tree: PDDAXSemanticTree,
-        matchesControl: (AXElementToken) -> Bool, currentAgent: String?, excluding excluded: Set<String> = []
-    ) throws {
-        let liveAgent = PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot)
-        let anchor = CGPoint(x: selected.frame.midX, y: selected.frame.midY)
+        matchesControl: (AXElementToken) -> Bool, currentAgent: String?, excluding excluded: Set<String> = [],
+        uid: String
+    ) throws -> CGRect {
         let matches = try PDDAXControlSelection.ordinaryTransferActions(in: tree.nodes).filter {
-            $0.agentLabel == selected.agentLabel || $0.frame.contains(anchor)
+            $0.agentLabel == selected.agentLabel
         }
-        guard (liveAgent == nil || currentAgent == nil || liveAgent == currentAgent),
-              matches.count == 1, let row = matches.first,
-              row.agentLabel == selected.agentLabel, row.frame == selected.frame, matchesControl(row.controlID),
-              PDDAXControlSelection.isEligibleTransferAction(
-                row, currentAgent: liveAgent ?? currentAgent, excluding: savedTransferExclusions.union(excluded)
-              ) else {
-            throw PDDTransferPrecommitError(detail: "无法重新确认选定的售后客服和转移控件")
+        guard matches.count == 1, let row = matches.first else {
+            throw PDDTransferPrecommitError(detail: "售后客服行无法唯一确认（可见匹配：\(matches.count)）")
         }
+        guard matchesControl(row.controlID) else {
+            throw PDDTransferPrecommitError(detail: "选定售后客服的转移控件已更换")
+        }
+        guard PDDAXControlSelection.isEligibleTransferAction(row, currentAgent: currentAgent,
+            excluding: savedTransferExclusions.union(excluded)) else {
+            throw PDDTransferPrecommitError(detail: "选定客服已不符合售后转移条件")
+        }
+        if row.frame != selected.frame {
+            AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-recipient-control-moved",
+                detail: "recipient=\(row.agentLabel); previous=\(selected.frame); current=\(row.frame)")
+        }
+        return row.frame
     }
 
     private func dismissTransferDialog(uid: String, lease: UIOperationLease,
