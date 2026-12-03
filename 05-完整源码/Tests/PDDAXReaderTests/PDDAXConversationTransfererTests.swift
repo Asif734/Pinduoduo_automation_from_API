@@ -13,7 +13,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
             .init(role: "AXWebArea", attributes: [("AXTitle", "客服甲")])
         ]), nodes: original.nodes)
         let backend = TransferBackendStub(tree: dialog)
-        let clicker = TransferClickerSpy { _ in backend.tree = self.transferredTree(recipient: "客服乙") }
+        let clicker = TransferClickerSpy(backend: backend) { _ in backend.tree = self.transferredTree(recipient: "客服乙") }
         let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: dialog),
             clicker: clicker, menuSubmitter: clicker, sleep: { _ in })
 
@@ -21,6 +21,118 @@ final class PDDAXConversationTransfererTests: XCTestCase {
 
         XCTAssertEqual(result, .transferred(agentLabel: "客服乙"))
         XCTAssertEqual(clicker.noReasonAnchors.map(\.minY), [220])
+    }
+
+    func testReplyHandoffRevealsOffscreenAfterSalesAccountBeforeSelectingIt() async throws {
+        let opening = handoffTree()
+        let visible = handoffTree(dialog: true)
+        let hidden = PDDAXSemanticTree(rootSnapshot: visible.rootSnapshot,
+            nodes: visible.nodes.map { $0.id.rawValue == 10
+                ? node(10, parent: 8, role: "AXGroup", value: "转移") : $0 })
+        let backend = TransferBackendStub(tree: opening)
+        backend.onScrollToVisible = { token in
+            XCTAssertEqual(token.rawValue, 10)
+            backend.tree = visible
+            return true
+        }
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 { backend.tree = hidden }
+        }
+        backend.onPress = { _ in
+            backend.tree = self.handoffTree(notices: [self.handoffNotice(id: "offscreen-confirmed")])
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+        let result = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+            lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) {
+            XCTAssertEqual($0.recipient, "客服乙")
+        }
+        XCTAssertEqual(result, .confirmed(agentLabel: "客服乙"))
+        XCTAssertEqual(clicker.clickedPoints.map(\.y), [112, 232])
+    }
+
+    func testReplyHandoffWaitsForLateRecipientRows() async throws {
+        let opening = handoffTree()
+        let populated = handoffTree(dialog: true)
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 {
+                backend.tree = .init(rootSnapshot: populated.rootSnapshot,
+                    nodes: populated.nodes.filter { [0, 1, 2, 3].contains($0.id.rawValue) })
+            }
+        }
+        backend.onPress = { _ in
+            backend.tree = self.handoffTree(notices: [self.handoffNotice(id: "loaded-confirmed")])
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { seconds in
+                if seconds == 0.15, backend.tree.nodes.count == 4 { backend.tree = populated }
+            })
+        let result = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+            lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) { _ in }
+        XCTAssertEqual(result, .confirmed(agentLabel: "客服乙"))
+    }
+
+    func testReplyHandoffScrollsTableWhenRowsAreNotExposedUntilVisible() async throws {
+        let opening = handoffTree()
+        let populated = handoffTree(dialog: true)
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 {
+                backend.tree = .init(rootSnapshot: populated.rootSnapshot,
+                    nodes: populated.nodes.filter { ![8, 9, 10, 11, 13].contains($0.id.rawValue) })
+            }
+        }
+        clicker.onScroll = { point, pixels in
+            XCTAssertEqual(point, CGPoint(x: 500, y: 210))
+            XCTAssertLessThan(pixels, 0)
+            backend.tree = populated
+            return true
+        }
+        backend.onPress = { _ in
+            backend.tree = self.handoffTree(notices: [self.handoffNotice(id: "scanned-confirmed")])
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+        let result = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+            lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) { _ in }
+        XCTAssertEqual(result, .confirmed(agentLabel: "客服乙"))
+    }
+
+    func testReplyHandoffRejectsRecipientWhoseRoleChangesDuringReveal() async throws {
+        let opening = handoffTree()
+        let populated = handoffTree(dialog: true)
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 {
+                backend.tree = .init(rootSnapshot: populated.rootSnapshot, nodes: populated.nodes.map {
+                    $0.id.rawValue == 10 ? self.node(10, parent: 8, role: "AXGroup", value: "转移") : $0
+                })
+            }
+        }
+        backend.onScrollToVisible = { _ in
+            backend.tree = .init(rootSnapshot: populated.rootSnapshot, nodes: populated.nodes.map {
+                $0.id.rawValue == 13 ? self.node(13, parent: 8, role: "AXStaticText", value: "售前") : $0
+            })
+            return true
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+        do {
+            _ = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+                expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+                lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) { _ in XCTFail("Unexpected submission") }
+            XCTFail("Expected a precommit failure")
+        } catch { XCTAssertTrue(error is PDDTransferPrecommitError) }
+        XCTAssertEqual(clicker.clickedPoints.map(\.y), [112])
+        XCTAssertFalse(backend.pressedIDs.map(\.rawValue).contains(101))
     }
 
     func testOfficialEscalationTransfersWithHiddenPaneAndNoCustomerMessage() async throws {
@@ -185,6 +297,32 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         XCTAssertTrue(backend.pressedIDs.isEmpty)
     }
 
+    func testReplyHandoffStopsIfSelectedRowDisappearsBeforeSubmission() async throws {
+        let opening = handoffTree()
+        let backend = TransferBackendStub(tree: opening)
+        let clicker = TransferClickerSpy()
+        clicker.onClick = { point in
+            if point.y == 112 { backend.tree = self.handoffTree(dialog: true) }
+            if point.y == 232 {
+                let current = backend.tree
+                backend.tree = .init(rootSnapshot: current.rootSnapshot,
+                    nodes: current.nodes.filter { ![8, 9, 10, 11, 13].contains($0.id.rawValue) })
+            }
+        }
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: opening),
+            clicker: clicker, sleep: { _ in })
+
+        do {
+            _ = try await transferer.transferReplyThenHandoff(uid: handoffUID,
+                expectedCustomerMessageIDs: [handoffTarget], excludedRecipients: [],
+                lease: UIOperationLeaseRegistry().acquire(uid: handoffUID)) { _ in
+                XCTFail("A missing recipient must never record submission intent")
+            }
+            XCTFail("Expected a precommit failure")
+        } catch { XCTAssertTrue(error is PDDTransferPrecommitError) }
+        XCTAssertFalse(backend.pressedIDs.map(\.rawValue).contains(101))
+    }
+
     func testReplyHandoffClosedDialogWithAStaleOrOutsideNoticeRemainsAmbiguous() async throws {
         let stale = handoffNotice(id: "transfer-old")
         let outside = handoffNotice(id: "unrelated-notice")
@@ -277,7 +415,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         backend.onPrepare = {
             if backend.foregroundPreparations == 2 { backend.tree = moved; opener.tree = moved }
         }
-        let clicker = TransferClickerSpy { _ in backend.tree = self.transferredTree(recipient: "客服甲") }
+        let clicker = TransferClickerSpy(backend: backend) { _ in backend.tree = self.transferredTree(recipient: "客服甲") }
         clicker.onClick = { point in
             if point == CGPoint(x: 735, y: 212) { backend.tree = self.transferDialogTree() }
         }
@@ -295,7 +433,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         let dialog = transferDialogTree()
         let backend = TransferBackendStub(tree: opening)
         let opener = TransferOpenerStub(tree: opening)
-        let clicker = TransferClickerSpy()
+        let clicker = TransferClickerSpy(backend: backend)
         clicker.onClick = { point in
             if point == CGPoint(x: 835, y: 112) { backend.tree = dialog }
             if point.y == 192 || point.y == 232 { backend.retainedElementWasReplaced = true }
@@ -338,7 +476,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
     func testOpeningFailureIsBoundedAndSavesAXEvidenceWithoutSelectingRecipient() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let backend = TransferBackendStub(tree: chatTree()); let clicker = TransferClickerSpy()
+        let backend = TransferBackendStub(tree: chatTree()); let clicker = TransferClickerSpy(backend: backend)
         let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: chatTree()),
             clicker: clicker, logRoot: root, menuSubmitter: clicker, sleep: { _ in })
         do {
@@ -360,7 +498,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
                 actionNames: ["AXPress"], isSettable: false, frame: node.frame)
         })
         let backend = TransferBackendStub(tree: dialog)
-        let clicker = TransferClickerSpy { _ in backend.tree = self.transferredTree(recipient: "客服甲") }
+        let clicker = TransferClickerSpy(backend: backend) { _ in backend.tree = self.transferredTree(recipient: "客服甲") }
         let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: dialog),
             clicker: clicker, menuSubmitter: clicker, sleep: { _ in })
         let result = try await transferer.transferToAnyHuman(uid: "customer", lease: UIOperationLeaseRegistry().acquire(uid: "customer"))
@@ -376,7 +514,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
             actionNames: ["AXPress"], isSettable: false)
         let dialog = PDDAXSemanticTree(rootSnapshot: original.rootSnapshot, nodes: original.nodes + [close])
         let backend = TransferBackendStub(tree: dialog)
-        let clicker = TransferClickerSpy()
+        let clicker = TransferClickerSpy(backend: backend)
         let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: dialog),
             clicker: clicker, menuSubmitter: clicker, sleep: { _ in })
         guard case .failed = try await transferer.transferToAnyHuman(uid: "customer",
@@ -387,7 +525,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         let dialog = transferDialogTree()
         let backend = TransferBackendStub(tree: dialog)
         let opener = TransferOpenerStub(tree: chatTree())
-        let clicker = TransferClickerSpy {
+        let clicker = TransferClickerSpy(backend: backend) {
             if $0 == 2 { backend.tree = self.transferredTree(recipient: "客服乙") }
         }
         let transferer = PDDAXConversationTransferer(
@@ -408,7 +546,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
 
     func testClosedDialogWithoutMatchingRecipientDoesNotClaimSuccessOrTryAnotherRecipient() async throws {
         let backend = TransferBackendStub(tree: transferDialogTree())
-        let clicker = TransferClickerSpy { _ in backend.tree = self.transferredTree(recipient: "主账号") }
+        let clicker = TransferClickerSpy(backend: backend) { _ in backend.tree = self.transferredTree(recipient: "主账号") }
         let transferer = PDDAXConversationTransferer(backend: backend,
             opener: TransferOpenerStub(tree: chatTree()), clicker: clicker, menuSubmitter: clicker, sleep: { _ in })
         let result = try await transferer.transferToAnyHuman(uid: "PDD-customer",
@@ -423,7 +561,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         let dialog = transferDialogTree(includePreSales: true)
 
         let expected: [(recipient: String?, rowY: CGFloat)] = [
-            ("客服甲", 180), (nil, 220), ("客服乙", 220), ("客服丙", 260), ("客服甲", 180)
+            ("客服甲", 180), (nil, 220), ("客服乙", 220), ("客服甲", 180), ("客服乙", 220)
         ]
         for (index, step) in expected.enumerated() {
             // Closing the dialog can expose an old notice for the chosen recipient.
@@ -431,7 +569,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
             let initial = step.recipient == nil
                 ? PDDAXSemanticTree(rootSnapshot: oldNotice.rootSnapshot, nodes: dialog.nodes) : dialog
             let backend = TransferBackendStub(tree: initial)
-            let clicker = TransferClickerSpy { _ in
+            let clicker = TransferClickerSpy(backend: backend) { _ in
                 backend.tree = step.recipient.map { self.transferredTree(recipient: $0) } ?? oldNotice
             }
             let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: initial),
@@ -491,7 +629,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
     func testReportsFailureAfterEveryEligibleAccountWasTried() async throws {
         let dialog = transferDialogTree()
         let backend = TransferBackendStub(tree: dialog)
-        let clicker = TransferClickerSpy()
+        let clicker = TransferClickerSpy(backend: backend)
         let transferer = PDDAXConversationTransferer(
             backend: backend, opener: TransferOpenerStub(tree: chatTree()),
             clicker: clicker, menuSubmitter: clicker, sleep: { _ in }
@@ -509,14 +647,14 @@ final class PDDAXConversationTransfererTests: XCTestCase {
     func testOnlyMainAccountAvailableSkipsTransfer() async throws {
         let dialog = transferDialogTree(onlyMainAccount: true)
         let backend = TransferBackendStub(tree: dialog)
-        let clicker = TransferClickerSpy()
+        let clicker = TransferClickerSpy(backend: backend)
         let transferer = PDDAXConversationTransferer(
             backend: backend, opener: TransferOpenerStub(tree: dialog), clicker: clicker, menuSubmitter: clicker, sleep: { _ in }
         )
         let result = try await transferer.transferToAnyHuman(
             uid: "PDD-customer", lease: UIOperationLeaseRegistry().acquire(uid: "PDD-customer")
         )
-        XCTAssertEqual(result, .failed("未找到可转移的客服账号"))
+        XCTAssertEqual(result, .failed(BilingualText.lines("未找到可转移的售后客服", "No eligible after-sales agent")))
         XCTAssertTrue(clicker.clickedPoints.isEmpty)
         XCTAssertTrue(clicker.noReasonAnchors.isEmpty)
     }
@@ -533,9 +671,9 @@ final class PDDAXConversationTransfererTests: XCTestCase {
     private func transferDialogTree(onlyMainAccount: Bool = false, includePreSales: Bool = false) -> PDDAXSemanticTree {
         var nodes = [
             node(0, role: "AXWindow"),
-            node(1, parent: 0, role: "AXGroup", value: "转移会话"),
+            node(1, parent: 0, role: "AXGroup", value: "转移会话", frame: .init(x: 300, y: 80, width: 400, height: 500)),
             node(2, parent: 1, role: "AXTextField", value: "请输入内容", settable: true),
-            node(3, parent: 1, role: "AXTable"),
+            node(3, parent: 1, role: "AXTable", frame: .init(x: 350, y: 130, width: 300, height: 160)),
             node(20, parent: 3, role: "AXRow"),
             node(21, parent: 20, role: "AXStaticText", value: "主账号"),
             node(22, parent: 20, role: "AXGroup", value: "转移",
@@ -592,6 +730,7 @@ private final class TransferBackendStub: PDDAXBackend {
     var onPrepare: (() -> Void)?
     var pressedIDs: [AXElementToken] = []
     var onPress: ((AXElementToken) -> Void)?
+    var onScrollToVisible: ((AXElementToken) -> Bool)?
     var tree: PDDAXSemanticTree
     init(tree: PDDAXSemanticTree) { self.tree = tree }
     func prepareForeground() async throws { foregroundPreparations += 1; onPrepare?() }
@@ -600,6 +739,7 @@ private final class TransferBackendStub: PDDAXBackend {
         { $0 == id && !self.retainedElementWasReplaced }
     }
     func performPress(_ id: AXElementToken) throws { pressedIDs.append(id); onPress?(id) }
+    func scrollToVisible(_ id: AXElementToken) throws -> Bool { onScrollToVisible?(id) ?? false }
     func setValue(_ text: String, on id: AXElementToken) throws {}
     func value(of id: AXElementToken) throws -> String { "" }
 }
@@ -622,13 +762,24 @@ private final class TransferOpenerStub: PDDConversationOpening {
 @MainActor
 private final class TransferClickerSpy: PDDTransferClicking, PDDTransferMenuSubmitting {
     var onClick: ((CGPoint) -> Void)?
+    var onScroll: ((CGPoint, Int32) -> Bool)?
     private let onSubmit: (Int) -> Void
     private(set) var clickedPoints: [CGPoint] = []
     private(set) var noReasonAnchors: [CGRect] = []
-    init(onSubmit: @escaping (Int) -> Void = { _ in }) { self.onSubmit = onSubmit }
+    private let backend: TransferBackendStub?
+    init(backend: TransferBackendStub? = nil, onSubmit: @escaping (Int) -> Void = { _ in }) {
+        self.backend = backend
+        self.onSubmit = onSubmit
+    }
     func click(at point: CGPoint) throws { clickedPoints.append(point); onClick?(point) }
+    func scroll(at point: CGPoint, pixels: Int32) throws -> Bool { onScroll?(point, pixels) ?? true }
     func submit(uid: String, anchor: CGRect, lease: UIOperationLease) async throws {
         noReasonAnchors.append(anchor)
         onSubmit(noReasonAnchors.count)
+    }
+    func submit(uid: String, anchor: CGRect, lease: UIOperationLease,
+                beforeSubmitting: (PDDAXSemanticTree) throws -> Void) async throws {
+        try beforeSubmitting(XCTUnwrap(backend).tree)
+        try await submit(uid: uid, anchor: anchor, lease: lease)
     }
 }

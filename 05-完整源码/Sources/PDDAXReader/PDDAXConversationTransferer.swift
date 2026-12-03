@@ -81,10 +81,12 @@ extension PDDLiveConversationTransferring {
 protocol PDDTransferClicking: AnyObject {
     func click(at point: CGPoint) throws
     func hover(at point: CGPoint) throws
+    func scroll(at point: CGPoint, pixels: Int32) throws -> Bool
 }
 
 extension PDDTransferClicking {
     func hover(at point: CGPoint) throws {}
+    func scroll(at point: CGPoint, pixels: Int32) throws -> Bool { false }
 }
 
 /// Only a failure before any transfer control was invoked permits automatic retry.
@@ -257,9 +259,9 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             let originalID = PDDConversationSnapshotLocator.activeIdentifier(in: initial.rootSnapshot)
             let originalLocator = PDDConversationSnapshotLocator.current(in: initial.rootSnapshot)
 
-            let tree = try await openDialog(uid: uid, initial: initial, expectedTargets: nil, lease: lease, verify: verify)
+            let opened = try await openDialog(uid: uid, initial: initial, expectedTargets: nil, lease: lease, verify: verify)
             try checkLease(lease, uid: uid)
-            guard let dialog = PDDAXControlSelection.transferDialog(in: tree.nodes) else {
+            guard let dialog = PDDAXControlSelection.transferDialog(in: opened.nodes) else {
                 throw PDDTransferPrecommitError(detail: "原转移弹窗已关闭")
             }
             // AX tokens are allocated per read. Bind the actual dialog element
@@ -283,19 +285,18 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                     throw PDDTransferPrecommitError(detail: "转移时切换了原会话")
                 }
             }
-            try verifyOpenDialog(tree)
             defer { dismissTransferDialog(uid: uid, lease: lease, verify: verifyOpenDialog) }
 
-            let actions = try PDDAXControlSelection.eligibleTransferActions(in: tree.nodes, currentAgent: agent)
-            let start = nextRecipientIndex(in: actions)
-            let index = (start..<actions.count).first { !excludedRecipients.contains(actions[$0].agentLabel) }
-                ?? (0..<start).first { !excludedRecipients.contains(actions[$0].agentLabel) }
-            guard let index else { return .failed("未找到可转移的其他客服账号") }
+            let (tree, actions) = try await findTransferActions(in: opened, uid: uid, lease: lease,
+                currentAgent: agent, excluding: excludedRecipients, verify: verifyOpenDialog)
+            let index = nextRecipientIndex(in: actions)
+            guard !actions.isEmpty else { return .failed(Self.noEligibleAfterSalesAgent) }
             let action = actions[index]
             guard let control = tree.nodes.first(where: { $0.id == action.controlID }) else {
                 throw PDDAXSelectionError.missing("客服转移控件")
             }
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-recipient-selected", detail: action.agentLabel)
+            let matchesControl = try backend.bindElement(action.controlID)
             try press(control, uid: uid, step: "transfer-recipient-clicked")
             try await sleep(0.15)
 
@@ -303,11 +304,8 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                 try await menuSubmitter.submit(uid: uid, anchor: action.frame, lease: lease) { current in
                     try checkLease(lease, uid: uid)
                     try verifyOpenDialog(current)
-                    if let row = try PDDAXControlSelection.ordinaryTransferActions(in: current.nodes).first(where: {
-                        $0.frame.contains(CGPoint(x: action.frame.midX, y: action.frame.midY))
-                    }), row.agentLabel != action.agentLabel {
-                        throw PDDTransferPrecommitError(detail: "转移时选定的接收客服行已变化")
-                    }
+                    try verifyTransferRecipient(action, in: current, matchesControl: matchesControl,
+                        currentAgent: agent, excluding: excludedRecipients)
                     if let attempt {
                         if let observed = replyHandoffResult(uid: uid, attempt: attempt, in: current, allowRejection: true) {
                             throw PDDTransferResultObserved(result: observed)
@@ -510,15 +508,29 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         while true {
             try lease.validate()
             try verify?(tree)
-            let actions = try PDDAXControlSelection.eligibleTransferActions(in: tree.nodes,
-                currentAgent: PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot))
+            let agent = PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot)
+            guard let dialog = PDDAXControlSelection.transferDialog(in: tree.nodes) else {
+                throw PDDTransferPrecommitError(detail: "无法验证转移弹窗")
+            }
+            let matchesDialog = try backend.bindElement(dialog.id)
+            func verifyDialog(_ current: PDDAXSemanticTree) throws {
+                guard let dialog = PDDAXControlSelection.transferDialog(in: current.nodes),
+                      matchesDialog(dialog.id),
+                      PDDAXIncomingTransfer.currentAgent(in: current.rootSnapshot) == agent else {
+                    throw PDDTransferPrecommitError(detail: "原转移弹窗或客服账号已变化")
+                }
+                try verify?(current)
+            }
+            let (freshTree, actions) = try await findTransferActions(in: tree, uid: uid, lease: lease,
+                currentAgent: agent, excluding: attemptedLabels, verify: verifyDialog)
+            tree = freshTree
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-rotation-candidates",
                 detail: actions.map(\.agentLabel).joined(separator: ","))
             let start = nextRecipientIndex(in: actions)
             let index = (start..<actions.count).first { !attemptedLabels.contains(actions[$0].agentLabel) }
                 ?? (0..<start).first { !attemptedLabels.contains(actions[$0].agentLabel) }
             guard let index else {
-                let reason = actions.isEmpty ? "未找到可转移的客服账号"
+                let reason = attemptedLabels.isEmpty ? Self.noEligibleAfterSalesAgent
                     : "已尝试全部可转移客服，均未确认转移成功"
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-failed", detail: reason)
                 return .failed(reason)
@@ -534,6 +546,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             guard let control = tree.nodes.first(where: { $0.id == action.controlID }) else {
                 throw PDDAXSelectionError.missing("客服转移控件")
             }
+            let matchesControl = try backend.bindElement(action.controlID)
             priorNotices.merge(noticeCounts(in: tree.rootSnapshot), uniquingKeysWith: max)
             try press(control, uid: uid, step: "transfer-recipient-clicked")
             try await sleep(0.15)
@@ -541,7 +554,12 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             if let verify { try verify(backend.readSemanticTree()) }
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started", detail: action.agentLabel)
             do {
-                try await menuSubmitter.submit(uid: uid, anchor: action.frame, lease: lease)
+                try await menuSubmitter.submit(uid: uid, anchor: action.frame, lease: lease) { current in
+                    try lease.validate()
+                    try verifyDialog(current)
+                    try verifyTransferRecipient(action, in: current, matchesControl: matchesControl,
+                        currentAgent: agent)
+                }
             } catch {
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-control-failed",
                     detail: "recipient=\(action.agentLabel) \(error.localizedDescription)")
@@ -563,6 +581,143 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                 return .failed("转移弹窗已关闭，但未确认接收客服为选定客服；停止进一步转移")
             }
             tree = confirmation.tree
+        }
+    }
+
+    private typealias TransferAction = PDDOrdinaryTransferAction<AXElementToken>
+
+    private func findTransferActions(
+        in initial: PDDAXSemanticTree, uid: String, lease: UIOperationLease,
+        currentAgent: String?, excluding excluded: Set<String>,
+        verify: (PDDAXSemanticTree) throws -> Void
+    ) async throws -> (PDDAXSemanticTree, [TransferAction]) {
+        var tree = initial
+        func readNext() async throws {
+            try await sleep(0.15)
+            try checkLease(lease, uid: uid)
+            tree = try backend.readSemanticTree()
+            try verify(tree)
+        }
+        func page() throws -> (all: [TransferAction], eligible: [TransferAction], viewport: CGRect?, clip: CGRect?) {
+            guard let dialog = PDDAXControlSelection.transferDialog(in: tree.nodes) else {
+                throw PDDTransferPrecommitError(detail: "原转移弹窗已关闭")
+            }
+            let actions = try PDDAXControlSelection.ordinaryTransferActions(in: tree.nodes, includeOffscreen: true)
+            let exclusions = savedTransferExclusions.union(excluded)
+            let eligible = actions.filter {
+                PDDAXControlSelection.isEligibleTransferAction($0, currentAgent: currentAgent, excluding: exclusions)
+            }
+            let viewport = PDDAXControlSelection.transferTableViewport(in: tree.nodes, dialog: dialog, actions: actions)
+            let clip = viewport ?? (PDDTransferMenuControls.valid(dialog.frame) ? dialog.frame : nil)
+            return (actions, eligible, viewport, clip)
+        }
+        func visible(_ actions: [TransferAction], in viewport: CGRect?) -> [TransferAction] {
+            actions.filter { PDDAXControlSelection.isVisibleTransferAction($0, in: viewport) }
+        }
+
+        try checkLease(lease, uid: uid)
+        try verify(tree)
+        var current = try page()
+        for _ in 0..<5 where current.eligible.isEmpty {
+            try await readNext()
+            current = try page()
+        }
+        let initialVisible = visible(current.eligible, in: current.clip)
+        if !initialVisible.isEmpty { return (tree, initialVisible) }
+
+        let exclusions = savedTransferExclusions.union(excluded)
+        let blocked = current.all.filter { exclusions.contains($0.agentLabel) }.count
+        let otherRejected = current.all.count - current.eligible.count - blocked
+        AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-table-search",
+            detail: "rows=\(current.all.count); eligible_offscreen=\(current.eligible.count); excluded=\(blocked); account_or_role_rejected=\(otherRejected)")
+        if !current.eligible.isEmpty {
+            let target = current.eligible[nextRecipientIndex(in: current.eligible)]
+            try checkLease(lease, uid: uid)
+            if try backend.scrollToVisible(target.controlID) {
+                try await readNext()
+                current = try page()
+                guard current.eligible.contains(where: { $0.agentLabel == target.agentLabel }) else {
+                    throw PDDTransferPrecommitError(detail: "滚动后无法核对选定的售后客服")
+                }
+                let revealed = visible(current.eligible, in: current.clip)
+                if revealed.contains(where: { $0.agentLabel == target.agentLabel }) {
+                    return (tree, revealed)
+                }
+            }
+        }
+
+        // Scan both directions in case the pane retained a previous scroll offset.
+        var moved = false
+        for direction: Int32 in [-1, 1] {
+            var reachedEnd = false
+            for _ in 0..<8 {
+                guard let viewport = current.viewport, !current.all.isEmpty else { break }
+                let before = current.all.map { "\($0.agentLabel):\($0.frame)" }
+                let distance = Int32(max(1, min(viewport.height * 0.75, 500)))
+                try checkLease(lease, uid: uid)
+                guard try clicker.scroll(at: CGPoint(x: viewport.midX, y: viewport.midY),
+                                         pixels: direction * distance) else { break }
+                try await readNext()
+                current = try page()
+                if current.all.map({ "\($0.agentLabel):\($0.frame)" }) == before {
+                    try await readNext()
+                    current = try page()
+                }
+                let revealed = visible(current.eligible, in: current.clip)
+                if !revealed.isEmpty { return (tree, revealed) }
+                if current.all.map({ "\($0.agentLabel):\($0.frame)" }) != before {
+                    moved = true
+                } else if current.viewport != nil, !visible(current.all, in: current.clip).isEmpty {
+                    reachedEnd = true
+                    break
+                }
+            }
+            guard reachedEnd else {
+                AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-table-incomplete",
+                    detail: "rows=\(current.all.count); eligible=\(current.eligible.count); scroll_boundary_unverified")
+                throw PDDTransferPrecommitError(detail: BilingualText.lines(
+                    "无法完整读取转移客服列表", "Could not inspect the full transfer recipient list"))
+            }
+        }
+        guard moved || visible(current.all, in: current.clip).count == current.all.count else {
+            throw PDDTransferPrecommitError(detail: BilingualText.lines(
+                "转移客服列表未滚动", "Transfer recipient list did not scroll"))
+        }
+        guard current.eligible.isEmpty else {
+            throw PDDTransferPrecommitError(detail: BilingualText.lines(
+                "无法显示合格售后的转移控件", "Could not reveal an eligible after-sales transfer control"))
+        }
+        AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-table-exhausted",
+            detail: "rows=\(current.all.count); eligible=0")
+        return (tree, [])
+    }
+
+    private static let noEligibleAfterSalesAgent = BilingualText.lines(
+        "未找到可转移的售后客服", "No eligible after-sales agent"
+    )
+
+    private var savedTransferExclusions: Set<String> {
+        PDDTransferExclusions.names(
+            from: UserDefaults.standard.string(forKey: PDDTransferExclusions.defaultsKey) ?? ""
+        )
+    }
+
+    private func verifyTransferRecipient(
+        _ selected: PDDOrdinaryTransferAction<AXElementToken>, in tree: PDDAXSemanticTree,
+        matchesControl: (AXElementToken) -> Bool, currentAgent: String?, excluding excluded: Set<String> = []
+    ) throws {
+        let liveAgent = PDDAXIncomingTransfer.currentAgent(in: tree.rootSnapshot)
+        let anchor = CGPoint(x: selected.frame.midX, y: selected.frame.midY)
+        let matches = try PDDAXControlSelection.ordinaryTransferActions(in: tree.nodes).filter {
+            $0.agentLabel == selected.agentLabel || $0.frame.contains(anchor)
+        }
+        guard (liveAgent == nil || currentAgent == nil || liveAgent == currentAgent),
+              matches.count == 1, let row = matches.first,
+              row.agentLabel == selected.agentLabel, row.frame == selected.frame, matchesControl(row.controlID),
+              PDDAXControlSelection.isEligibleTransferAction(
+                row, currentAgent: liveAgent ?? currentAgent, excluding: savedTransferExclusions.union(excluded)
+              ) else {
+            throw PDDTransferPrecommitError(detail: "无法重新确认选定的售后客服和转移控件")
         }
     }
 
@@ -744,6 +899,17 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
 
 @MainActor
 final class CGEventPDDTransferClicker: PDDTransferClicking {
+    func scroll(at point: CGPoint, pixels: Int32) throws -> Bool {
+        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+            wheelCount: 1, wheel1: pixels, wheel2: 0, wheel3: 0) else {
+            throw PDDConversationTransferError.clickFailed
+        }
+        try hover(at: point)
+        event.location = point
+        event.post(tap: .cghidEventTap)
+        return true
+    }
+
     func hover(at point: CGPoint) throws {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
             mouseCursorPosition: point, mouseButton: .left) else { throw PDDConversationTransferError.clickFailed }

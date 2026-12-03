@@ -1,5 +1,15 @@
 import Foundation
 
+enum PDDTransferExclusions {
+    static let defaultsKey = "transferExcludedAccounts"
+
+    static func names(from text: String) -> Set<String> {
+        Set(text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty })
+    }
+}
+
 enum PDDAXControlSelection {
     static func conversationCandidates<ID: Hashable>(
         in nodes: [PDDAXSemanticNode<ID>]
@@ -140,7 +150,7 @@ enum PDDAXControlSelection {
     }
 
     static func ordinaryTransferActions<ID: Hashable>(
-        in nodes: [PDDAXSemanticNode<ID>]
+        in nodes: [PDDAXSemanticNode<ID>], includeOffscreen: Bool = false
     ) throws -> [PDDOrdinaryTransferAction<ID>] {
         guard let dialog = transferDialog(in: nodes) else {
             throw PDDAXSelectionError.missing("转移会话弹窗")
@@ -148,12 +158,13 @@ enum PDDAXControlSelection {
         let index = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
         let dialogNodes = descendants(of: dialog.id, nodes: nodes)
         var seen = Set<ID>()
-        return dialogNodes.filter { exactTexts($0).contains("转移") }.compactMap { labelNode in
+        let labels = dialogNodes.filter { exactTexts($0).contains("转移") }
+        let actions: [PDDOrdinaryTransferAction<ID>] = labels.compactMap { labelNode in
             let control = nearestAncestor(
                 of: labelNode, in: index,
                 matching: { hasClass($0, fragment: "item-btn-transfer") }
             ) ?? labelNode
-            guard PDDTransferMenuControls.valid(control.frame), seen.insert(control.id).inserted else { return nil }
+            guard seen.insert(control.id).inserted else { return nil }
             let sameVisualRow = dialogNodes.filter { candidate in
                 guard candidate.id != labelNode.id,
                       candidate.role == "AXStaticText",
@@ -166,6 +177,7 @@ enum PDDAXControlSelection {
             let hierarchicalRow = nearestAncestor(
                 of: labelNode, in: index, matching: { $0.role == "AXRow" }
             ).map { [ $0 ] + descendants(of: $0.id, nodes: nodes) } ?? []
+            guard !hierarchicalRow.isEmpty || PDDTransferMenuControls.valid(control.frame) else { return nil }
             let label = (hierarchicalRow.isEmpty
                 ? sameVisualRow.sorted { $0.frame.minX < $1.frame.minX }
                 : hierarchicalRow).flatMap(exactTexts).first { text in
@@ -180,17 +192,70 @@ enum PDDAXControlSelection {
             if $0.frame.minY == $1.frame.minY { return $0.frame.minX < $1.frame.minX }
             return $0.frame.minY < $1.frame.minY
         }
+        guard !includeOffscreen else { return actions }
+        let viewport = transferTableViewport(in: nodes, dialog: dialog, actions: actions)
+        let clip = viewport ?? (PDDTransferMenuControls.valid(dialog.frame) ? dialog.frame : nil)
+        return actions.filter { isVisibleTransferAction($0, in: clip) }
+    }
+
+    static func isVisibleTransferAction<ID>(_ action: PDDOrdinaryTransferAction<ID>, in viewport: CGRect?) -> Bool {
+        PDDTransferMenuControls.valid(action.frame)
+            && (viewport?.contains(CGPoint(x: action.frame.midX, y: action.frame.midY)) ?? true)
+    }
+
+    static func transferTableViewport<ID: Hashable>(
+        in nodes: [PDDAXSemanticNode<ID>], dialog: PDDAXSemanticNode<ID>, actions: [PDDOrdinaryTransferAction<ID>]
+    ) -> CGRect? {
+        guard PDDTransferMenuControls.valid(dialog.frame) else { return nil }
+        let index = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+        let tables = Set(actions.compactMap { action in
+            index[action.controlID].flatMap { control in
+                nearestAncestor(of: control, in: index, matching: { $0.role == "AXTable" })?.id
+            }
+        })
+        guard tables.count == 1, let table = tables.first.flatMap({ index[$0] }),
+              isDescendant(table, of: dialog.id, in: index) else { return nil }
+        let scrollContainer = nearestAncestor(of: table, in: index) { node in
+            isDescendant(node, of: dialog.id, in: index)
+                && (node.role == "AXScrollArea" || hasClass(node, fragment: "el-table__body-wrapper")
+                    || hasClass(node, fragment: "el-scrollbar__wrap"))
+        }
+        let bounds = PDDTransferMenuControls.valid(table.frame) ? table.frame : scrollContainer?.frame ?? .zero
+        let tableFrame = bounds.intersection(dialog.frame)
+        let clip = scrollContainer?.frame ?? .zero
+        let viewport = PDDTransferMenuControls.valid(clip) ? tableFrame.intersection(clip) : tableFrame
+        return PDDTransferMenuControls.valid(viewport) ? viewport : nil
     }
 
     static func eligibleTransferActions<ID: Hashable>(
-        in nodes: [PDDAXSemanticNode<ID>], currentAgent: String? = nil
+        in nodes: [PDDAXSemanticNode<ID>], currentAgent: String? = nil, excluding excluded: Set<String> = []
     ) throws -> [PDDOrdinaryTransferAction<ID>] {
-        try ordinaryTransferActions(in: nodes).filter { action in
-            action.agentLabel != "未命名客服" && action.agentLabel != currentAgent && !action.routingLabels.contains { label in
-                let accountName = label.split(maxSplits: 1, whereSeparator: { $0 == ":" || $0 == "：" }).first
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                return accountName == "主账号" || (currentAgent != nil && accountName == currentAgent)
-            }
+        try ordinaryTransferActions(in: nodes).filter {
+            isEligibleTransferAction($0, currentAgent: currentAgent, excluding: excluded)
+        }
+    }
+
+    static func isEligibleTransferAction<ID>(
+        _ action: PDDOrdinaryTransferAction<ID>, currentAgent: String?, excluding excluded: Set<String>
+    ) -> Bool {
+        guard !excluded.contains(action.agentLabel), action.agentLabel != "未命名客服",
+              action.agentLabel != currentAgent else { return false }
+
+        let labels = action.routingLabels
+        guard !labels.contains(where: { label in
+            let accountName = label.split(maxSplits: 1, whereSeparator: { $0 == ":" || $0 == "：" }).first
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            return accountName == "主账号" || (currentAgent != nil && accountName == currentAgent)
+        }) else { return false }
+
+        let roles = labels.filter { $0 != action.agentLabel }.map { $0.lowercased() }
+        guard !roles.contains(where: {
+            $0.contains("售前") || $0.contains("backend service team")
+                || $0.range(of: #"\bpre[\s-]*sales?\b"#, options: .regularExpression) != nil
+        }) else { return false }
+        return roles.contains {
+            $0.hasPrefix("售后")
+                || $0.range(of: #"^after[\s-]*sales?(?:\b|service\b)"#, options: .regularExpression) != nil
         }
     }
 

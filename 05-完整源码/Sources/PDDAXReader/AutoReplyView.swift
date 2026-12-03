@@ -8,6 +8,9 @@ struct AutoReplyView: View {
     @State private var confirmingDataReset = false
     @State private var showingHostedKeySetup = false
     @State private var checkedHostedKeyOnLaunch = false
+    @AppStorage(PDDTransferExclusions.defaultsKey) private var transferExclusions = ""
+    @State private var showingTransferExclusions = false
+    @State private var transferExclusionsDraft = ""
 
     @MainActor
     init() {
@@ -145,6 +148,13 @@ struct AutoReplyView: View {
                         }
                         .disabled(model.canStop)
                         .accessibilityIdentifier("hosted-api-key")
+                        Button {
+                            transferExclusionsDraft = transferExclusions
+                            showingTransferExclusions = true
+                        } label: {
+                            toolbarLabel("转移排除名单", "Transfer Exclusions")
+                        }
+                        .accessibilityIdentifier("transfer-exclusions")
                         Button { Task { await model.downloadLogs() } } label: {
                             toolbarLabel("下载日志", "Download Logs")
                         }
@@ -276,6 +286,9 @@ struct AutoReplyView: View {
         .sheet(isPresented: $showingHostedKeySetup) {
             HostedAPIKeySetupView(save: model.saveHostedAPIKey)
         }
+        .sheet(isPresented: $showingTransferExclusions) {
+            transferExclusionsSheet
+        }
         .alert(BilingualText.lines("删除日志？", "Delete logs?"), isPresented: $confirmingLogDeletion) {
             Button(BilingualText.lines("删除日志", "Delete Logs"), role: .destructive) {
                 Task { await model.deleteLogs() }
@@ -300,6 +313,42 @@ struct AutoReplyView: View {
         .onDisappear {
             model.viewDisappeared()
         }
+    }
+
+    private var transferExclusionsSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(BilingualText.lines("转移排除名单", "Transfer Exclusions"))
+                .font(.headline)
+            Text(BilingualText.lines(
+                "每行填写一个客服账号，名称须与拼多多转移会话窗口一致。",
+                "Enter one account per line using the name shown in Pinduoduo’s transfer dialog."
+            ))
+            TextEditor(text: $transferExclusionsDraft)
+                .frame(minHeight: 120)
+                .padding(4)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(.secondary.opacity(0.35))
+                        .allowsHitTesting(false)
+                }
+                .accessibilityLabel(BilingualText.lines("排除的客服账号", "Excluded accounts"))
+            HStack {
+                Spacer()
+                Button(BilingualText.lines("取消", "Cancel")) {
+                    showingTransferExclusions = false
+                }
+                .keyboardShortcut(.cancelAction)
+                Button(BilingualText.lines("保存", "Save")) {
+                    transferExclusions = PDDTransferExclusions.names(from: transferExclusionsDraft)
+                        .sorted()
+                        .joined(separator: "\n")
+                    showingTransferExclusions = false
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
     }
 
     private func toolbarLabel(_ chinese: String, _ english: String) -> some View {
