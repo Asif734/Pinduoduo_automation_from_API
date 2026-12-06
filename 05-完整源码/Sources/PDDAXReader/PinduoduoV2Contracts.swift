@@ -1,8 +1,8 @@
 import Foundation
 
 enum PinduoduoV2Configuration {
-    static let origin = URL(string: "https://grozziie.zjweiting.com:8035")!
-    static let baseURL = URL(string: "https://grozziie.zjweiting.com:8035/api/codex/pinduoduo/v2")!
+    static let origin = URL(string: "https://grozziieget.zjweiting.com:8033")!
+    static let baseURL = URL(string: "https://grozziieget.zjweiting.com:8033/hongkong-codex-bridge/api/codex/pinduoduo/v2")!
     static let storeID = "pinduoduo-default"
     static let platform = "pinduoduo"
     static let authenticationHeader = "X-Pinduoduo-Key"

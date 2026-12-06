@@ -26,14 +26,18 @@ final class PDDAXControlSelectionTests: XCTestCase {
         XCTAssertEqual(try PDDAXControlSelection.eligibleTransferActions(in: nodes).map(\.controlID), ["control"])
     }
 
-    func testExcludesMainAccountEvenWhenItsRowContainsAfterSalesText() throws {
+    func testAfterSalesRoutingUsesRoleTextAndPreservesAccountExclusions() throws {
         let accounts = [
             ("主账号", "售后"),
             ("主账号： 主账号", "After-sales service"),
             ("格志打印小赵", "售后After-salesservice"),
             ("格志打印机小七", "售后 王梅After-sales service"),
-            ("格志打印机西西", "售后 叶定英After-sales service"),
-            ("格志打印机初一", "售前 张晓坤")
+            ("格志打印机西西", "After-sales service"),
+            ("格志打印机小硕", "售后-孟加拉 After-sales service"),
+            ("售前-小邹", "售前邹亚男"),
+            ("格志打印小关", "李娟 backend service team"),
+            ("售后-无角色账号", ""),
+            ("混合角色", "售后 / 售前 Pre-sale")
         ]
         var nodes = [
             node("dialog", role: "AXGroup", value: "转移会话"),
@@ -43,14 +47,25 @@ final class PDDAXControlSelectionTests: XCTestCase {
             let row = "row-\(index)"
             nodes += [
                 node(row, parent: "dialog", role: "AXRow"),
-                node("name-\(index)", parent: row, role: "AXStaticText", value: account.0),
-                node("remark-\(index)", parent: row, role: "AXStaticText", value: account.1),
+                node("account-cell-\(index)", parent: row, role: "AXCell"),
+                node("name-\(index)", parent: "account-cell-\(index)", role: "AXStaticText", value: account.0),
+                node("role-cell-\(index)", parent: row, role: "AXCell"),
+                node("role-\(index)", parent: "role-cell-\(index)", role: "AXStaticText", value: account.1),
                 node("transfer-\(index)", parent: row, role: "AXGroup", value: "转移",
                      frame: .init(x: 500, y: 140 + 40 * index, width: 48, height: 24))
             ]
         }
         let eligible = try PDDAXControlSelection.eligibleTransferActions(in: nodes)
-        XCTAssertEqual(eligible.map(\.agentLabel), ["格志打印小赵", "格志打印机小七", "格志打印机西西", "格志打印机初一"])
+        XCTAssertEqual(eligible.map(\.agentLabel), ["格志打印小赵", "格志打印机小七", "格志打印机西西", "格志打印机小硕"])
+
+        let exclusions = PDDTransferExclusions.names(from: "  格志打印机小硕  \n\n格志打印机小硕")
+        XCTAssertEqual(exclusions, ["格志打印机小硕"])
+        XCTAssertEqual(try PDDAXControlSelection.eligibleTransferActions(
+            in: nodes, currentAgent: "格志打印小赵", excluding: exclusions
+        ).map(\.agentLabel), ["格志打印机小七", "格志打印机西西"])
+        XCTAssertTrue(try PDDAXControlSelection.eligibleTransferActions(
+            in: nodes, excluding: Set(eligible.map(\.agentLabel))
+        ).isEmpty)
     }
 
     func testSelectsOnlyComposerUnderChatPanel() throws {
