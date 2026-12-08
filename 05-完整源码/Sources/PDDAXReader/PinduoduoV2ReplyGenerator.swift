@@ -8,6 +8,7 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
     let now: @Sendable () -> Date
     let sleep: @Sendable (Duration) async throws -> Void
     let overallWait: TimeInterval
+    let currentServer: @Sendable () -> PinduoduoV2Server
 
     var serializesGenerationBehindActiveDelivery: Bool { true }
 
@@ -17,7 +18,8 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
         credentials: any PinduoduoV2CredentialProviding = PinduoduoV2EnvironmentCredentialProvider(),
         now: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-        overallWait: TimeInterval = 600
+        overallWait: TimeInterval = 600,
+        currentServer: (@Sendable () -> PinduoduoV2Server)? = nil
     ) {
         self.rootDirectory = rootDirectory
         self.client = client
@@ -25,6 +27,7 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
         self.now = now
         self.sleep = sleep
         self.overallWait = overallWait
+        self.currentServer = currentServer ?? { client.server }
     }
 
     func generate(_ capture: AutoReplyCapture) async throws -> CodexReplyResult {
@@ -34,7 +37,7 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
     func generate(jobID: UUID, capture: AutoReplyCapture) async throws -> CodexReplyResult {
         let key = try credentials.apiKey()
         let store = PinduoduoV2GenerationOutboxStore(rootDirectory: rootDirectory)
-        var record = try PinduoduoV2RequestBuilder(rootDirectory: rootDirectory, now: now)
+        var record = try PinduoduoV2RequestBuilder(rootDirectory: rootDirectory, now: now, server: currentServer())
             .freeze(localJobID: jobID, capture: capture)
         guard record.phase != .expired else { throw PinduoduoV2ClientError.expired }
         let mediaBindingCode = PinduoduoV2GenerationOutboxRecord.invalidMediaBindingCode
@@ -42,6 +45,14 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
             record.markInvalidMediaBindings()
             try store.save(record)
             throw PinduoduoV2ClientError.invalidRequest("\(mediaBindingCode): frozen media request requires review")
+        }
+        guard let server = record.boundServer else {
+            throw PinduoduoV2ClientError.invalidRequest("The original hosted server could not be verified. Review this job before retrying.")
+        }
+        let client = client.routed(to: server)
+        if record.server == nil {
+            record.server = server
+            try store.save(record)
         }
         try validateFrozenFiles(record.files)
         let deadline = now().addingTimeInterval(overallWait)
@@ -71,7 +82,7 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
                     // by conflicting input. Preserve its binding and poll the
                     // error; rejected input cannot replace synchronized hashes.
                     if accepted.status != "failed" && accepted.status != "expired" {
-                        try PinduoduoV2HistoryLedger(rootDirectory: rootDirectory, customerUID: record.customerUid)
+                        try PinduoduoV2HistoryLedger(rootDirectory: rootDirectory, customerUID: record.customerUid, server: server)
                             .markAccepted(messages: record.messageFingerprints, media: record.mediaFingerprints)
                     }
                 } catch let error as PinduoduoV2ClientError {
@@ -127,7 +138,7 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
                         storeId: binding.storeId,
                         customerUid: binding.customerUid,
                         historyVersion: binding.historyVersion,
-                        resultDigest: digest
+                        resultDigest: digest, server: server
                     )
                     record.phase = .completed
                     record.result = receipt

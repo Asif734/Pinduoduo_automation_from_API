@@ -1,8 +1,41 @@
 import Foundation
 
+enum PinduoduoV2Server: String, Codable, Sendable, CaseIterable {
+    case singapore
+    case hongkong
+
+    static let preferenceKey = "pinduoduoV2Server"
+    static var selected: Self {
+        UserDefaults.standard.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .hongkong
+    }
+
+    var label: String {
+        switch self {
+        case .singapore: "Singapore server"
+        case .hongkong: "Hongkong Server"
+        }
+    }
+
+    var origin: URL {
+        switch self {
+        case .singapore: URL(string: "https://grozziie.zjweiting.com:8035")!
+        case .hongkong: URL(string: "https://grozziieget.zjweiting.com:8033")!
+        }
+    }
+
+    var baseURL: URL {
+        let root = self == .hongkong ? origin.appendingPathComponent("hongkong-codex-bridge") : origin
+        return root.appendingPathComponent("api/codex/pinduoduo/v2")
+    }
+
+    static func fromPollURL(_ value: String?) -> Self? {
+        guard let value, let url = URL(string: value), url.scheme == "https",
+              url.user == nil, url.password == nil else { return nil }
+        return allCases.first { url.host?.lowercased() == $0.origin.host && url.port == $0.origin.port }
+    }
+}
+
 enum PinduoduoV2Configuration {
-    static let origin = URL(string: "https://grozziieget.zjweiting.com:8033")!
-    static let baseURL = URL(string: "https://grozziieget.zjweiting.com:8033/hongkong-codex-bridge/api/codex/pinduoduo/v2")!
     static let storeID = "pinduoduo-default"
     static let platform = "pinduoduo"
     static let authenticationHeader = "X-Pinduoduo-Key"
@@ -172,6 +205,7 @@ struct PinduoduoV2GenerationReceipt: Codable, Equatable, Sendable {
     let customerUid: String
     let historyVersion: String
     let resultDigest: String
+    var server: PinduoduoV2Server? = nil
 }
 
 enum PinduoduoV2ClientError: Error, LocalizedError, Equatable {

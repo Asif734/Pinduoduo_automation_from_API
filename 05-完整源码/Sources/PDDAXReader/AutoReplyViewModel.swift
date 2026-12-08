@@ -106,6 +106,18 @@ final class AutoReplyViewModel: ObservableObject {
     var canStop: Bool { desiredRunning || isRunning }
     var needsHostedAPIKey: Bool { (try? PinduoduoV2EnvironmentCredentialProvider().apiKey()) == nil }
 
+    @Published private(set) var selectedServer = PinduoduoV2Server.selected
+
+    var canChangeServer: Bool { !canStop && !isResettingData && prewarmTask == nil }
+
+    func changeServer(_ server: PinduoduoV2Server) {
+        guard canChangeServer, server != selectedServer else { return }
+        UserDefaults.standard.set(server.rawValue, forKey: PinduoduoV2Server.preferenceKey)
+        selectedServer = server
+        compatibilityReport = nil
+        startupPrepared = false
+    }
+
     func saveHostedAPIKey(_ key: String) throws {
         try PinduoduoV2EnvironmentCredentialProvider.saveAPIKey(key)
         compatibilityReport = nil
@@ -166,7 +178,8 @@ final class AutoReplyViewModel: ObservableObject {
         diskHealthChecker: (any AutoReplyDiskHealthChecking)? = nil,
         startupPrewarm: (@Sendable () async throws -> Void)? = nil,
         compatibilityCheck: @escaping @MainActor () async -> PDDCompatibilityReport = {
-            await PDDCompatibilityChecker.check()
+            await PDDCompatibilityChecker.check(apiProbe: LivePinduoduoV2ReadinessProbe(
+                client: PinduoduoV2APIClient(server: PinduoduoV2Server.selected)))
         },
         relaunchForReset: @escaping @MainActor () throws -> Void = { try AutoReplyDataReset.relaunch() },
         permissionPrompt: @escaping @Sendable () -> Bool = {
@@ -439,7 +452,9 @@ final class AutoReplyViewModel: ObservableObject {
 
     func runCompatibilityCheck() async {
         status = BilingualText.lines("正在检查兼容性…", "Checking compatibility…")
+        let server = selectedServer
         let report = await compatibilityCheck()
+        guard server == selectedServer else { return }
         compatibilityReport = report
         status = report.summary
     }
@@ -615,11 +630,12 @@ final class AutoReplyViewModel: ObservableObject {
         let scheduler = try AutoReplyScheduler(
             driver: driver,
             generator: PinduoduoV2ReplyGenerator(
-                rootDirectory: root, client: apiClient, credentials: credentials
+                rootDirectory: root, client: apiClient, credentials: credentials,
+                currentServer: { PinduoduoV2Server.selected }
             ),
             hostedDeliveryRecorder: deliveryRecorder,
             store: AutoReplyStore(rootDirectory: root),
-            codexExecutablePath: PinduoduoV2Configuration.baseURL.absoluteString,
+            codexExecutablePath: PinduoduoV2Server.selected.baseURL.absoluteString,
             generationTimeout: .seconds(660)
         )
         try CustomerMessageReceipts(root: root).prepare()
@@ -729,7 +745,7 @@ final class AutoReplyViewModel: ObservableObject {
             warmSenseVoice: { if let senseVoice { try await senseVoice.prepare() } },
             checkCodex: {
                 let key = try credentials.apiKey()
-                _ = try await apiClient.status(apiKey: key, cacheLifetime: 0)
+                _ = try await apiClient.routed(to: PinduoduoV2Server.selected).status(apiKey: key, cacheLifetime: 0)
                 await deliveryRecorder.flushPending()
             }
         )

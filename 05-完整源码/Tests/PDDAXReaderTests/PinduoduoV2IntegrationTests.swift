@@ -106,7 +106,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
             let root = temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
             let capture = try makeCapture(uid: "customer", messages: [message("q", .customer, customerText, seconds: 0)], targets: ["q"])
             let id = UUID()
-            var record = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: id, capture: capture)
+            var record = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .hongkong).freeze(localJobID: id, capture: capture)
             record.phase = .accepted; record.hostedJobID = "existing-job"
             record.pollURL = "/api/codex/pinduoduo/v2/replies/existing-job?storeId=pinduoduo-default"
             try PinduoduoV2GenerationOutboxStore(rootDirectory: root).save(record)
@@ -133,7 +133,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let capture = try makeCapture(uid: "customer", messages: [message("previous", .customer, "Can you help me with this printer?", seconds: -5), image], targets: ["photo"])
         let id = UUID()
         // An already accepted media request needs no reupload to poll its result.
-        let record = PinduoduoV2GenerationOutboxRecord(localJobID: id, customerUid: "customer", historyVersion: "accepted-photo", idempotencyKey: id.uuidString, requestJSON: Data(), files: [], messageFingerprints: [:], mediaFingerprints: [:], createdAt: Date(), phase: .accepted, hostedJobID: "existing-job", pollURL: "/api/codex/pinduoduo/v2/replies/existing-job?storeId=pinduoduo-default")
+        let record = PinduoduoV2GenerationOutboxRecord(localJobID: id, customerUid: "customer", historyVersion: "accepted-photo", idempotencyKey: id.uuidString, requestJSON: Data(), files: [], messageFingerprints: [:], mediaFingerprints: [:], createdAt: Date(), phase: .accepted, hostedJobID: "existing-job", pollURL: "/api/codex/pinduoduo/v2/replies/existing-job?storeId=pinduoduo-default", server: .hongkong)
         try PinduoduoV2GenerationOutboxStore(rootDirectory: root).save(record)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: completedJSON(jobID: "existing-job", uid: "customer", historyVersion: "accepted-photo")) as? [String: Any])
         var reply = object["reply"] as! [String: Any]; reply["reply_text"] = "Would you like a human agent?"; object["reply"] = reply
@@ -147,7 +147,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let root = temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let capture = try makeCapture(uid: "customer", messages: [message("q", .customer, "请继续处理售后", seconds: 0)], targets: ["q"])
         let id = UUID()
-        var record = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: id, capture: capture)
+        var record = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .hongkong).freeze(localJobID: id, capture: capture)
         record.phase = .accepted; record.hostedJobID = "existing-job"; record.pollURL = "/api/codex/pinduoduo/v2/replies/existing-job?storeId=pinduoduo-default"
         try PinduoduoV2GenerationOutboxStore(rootDirectory: root).save(record)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: completedJSON(jobID: "existing-job", uid: "customer", historyVersion: record.historyVersion)) as? [String: Any])
@@ -254,8 +254,8 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let root = temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let capture = try makeCapture(uid: "customer", messages: [message("q", .customer, "question", seconds: 0)], targets: ["q"])
         let localID = UUID()
-        let record = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: localID, capture: capture)
-        let ledger = PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: "customer")
+        let record = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .hongkong).freeze(localJobID: localID, capture: capture)
+        let ledger = PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: "customer", server: .hongkong)
         try ledger.markAccepted(messages: ["q": "previously-accepted-fingerprint"], media: [:])
         let acceptance = json(["jobId": "hosted", "status": "failed", "createdAt": "now", "updatedAt": "now",
             "platform": "pinduoduo", "storeId": "pinduoduo-default", "customerUid": "customer",
@@ -310,7 +310,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let body = json(["jobId": "hosted", "status": "queued", "createdAt": "now", "updatedAt": "now",
             "platform": "pinduoduo", "storeId": "pinduoduo-default", "customerUid": "private-wrong-customer",
             "historyVersion": record.historyVersion, "pollUrl": "/api/codex/pinduoduo/v2/replies/hosted"])
-        let client = PinduoduoV2APIClient(transport: RecordingV2Transport(responses: [.success(response(status: 202, body: body))]))
+        let client = PinduoduoV2APIClient(transport: RecordingV2Transport(responses: [.success(response(status: 202, body: body))]), server: .singapore)
         do {
             _ = try await client.submit(record, apiKey: "private-key"); XCTFail("Wrong customer must be rejected")
         } catch {
@@ -329,7 +329,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
                 "platform": "pinduoduo", "storeId": "pinduoduo-default", "customerUid": "customer",
                 "historyVersion": record.historyVersion, "pollUrl": "/api/codex/pinduoduo/v2/replies/hosted"])
             let transport = RecordingV2Transport(responses: [.success(response(status: 202, body: body))])
-            let accepted = try await PinduoduoV2APIClient(transport: transport).submit(record, apiKey: "key")
+            let accepted = try await PinduoduoV2APIClient(transport: transport, server: .singapore).submit(record, apiKey: "key")
             XCTAssertEqual(accepted.jobId, "hosted")
             XCTAssertEqual(accepted.status, status)
         }
@@ -811,11 +811,85 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         XCTAssertEqual(request.messages.map(\.id), [next.id])
     }
 
+    func testSingaporeAndHongkongUseTheirOwnStatusEndpoints() async throws {
+        for (server, endpoint) in [
+            (PinduoduoV2Server.singapore, "https://grozziie.zjweiting.com:8035/api/codex/pinduoduo/v2/status"),
+            (PinduoduoV2Server.hongkong, "https://grozziieget.zjweiting.com:8033/hongkong-codex-bridge/api/codex/pinduoduo/v2/status")
+        ] {
+            let transport = RecordingV2Transport(responses: [.success(response(status: 200, body: readyStatusJSON()))])
+            _ = try await PinduoduoV2APIClient(transport: transport, server: server).status(apiKey: "pdd-private")
+            XCTAssertEqual(transport.requests.first?.request.url?.absoluteString, endpoint + "?storeId=pinduoduo-default")
+        }
+    }
+
+    func testSwitchKeepsFrozenJobsPinnedAndStartsNewJobsOnSelectedServer() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let question = message("middlePanel_list_q", .customer, "How?", seconds: 0)
+        let capture = try makeCapture(uid: "GZC-SWITCH", messages: [question], targets: [question.id])
+        let existing = UUID()
+        let fresh = UUID()
+        let frozen = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .singapore)
+            .freeze(localJobID: existing, capture: capture)
+        try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: capture.uid, server: .singapore)
+            .markAccepted(messages: frozen.messageFingerprints, media: [:])
+        XCTAssertTrue(try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: capture.uid, server: .hongkong)
+            .snapshot().messages.isEmpty)
+
+        let transport = RecordingV2Transport(responses: [
+            .success(response(status: 200, body: readyStatusJSON())), .failure(PinduoduoV2ClientError.invalidRequest("probe")),
+            .success(response(status: 200, body: readyStatusJSON())), .failure(PinduoduoV2ClientError.invalidRequest("probe"))
+        ])
+        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root,
+            client: PinduoduoV2APIClient(transport: transport), credentials: FixedV2Credential(value: "key"),
+            currentServer: { .hongkong })
+        for id in [existing, fresh] {
+            await XCTAssertThrowsErrorAsync { _ = try await generator.generate(jobID: id, capture: capture) }
+        }
+        XCTAssertEqual(transport.requests.map { $0.request.url?.host },
+                       Array(repeating: PinduoduoV2Server.singapore.origin.host, count: 2)
+                       + Array(repeating: PinduoduoV2Server.hongkong.origin.host, count: 2))
+        let outbox = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
+        XCTAssertEqual(try outbox.load(existing)?.server, .singapore)
+        XCTAssertEqual(try outbox.load(fresh)?.server, .hongkong)
+    }
+
+    func testHongkongPollReconstructsBridgeAndRejectsSingapore() async throws {
+        let transport = RecordingV2Transport(responses: [
+            .success(response(status: 200, body: completedJSON(jobID: "job", uid: "uid", historyVersion: "v1")))
+        ])
+        let client = PinduoduoV2APIClient(transport: transport, server: .hongkong)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await client.poll(url: PinduoduoV2Server.singapore.baseURL.appendingPathComponent("replies/job"),
+                expectedJobID: "job", customerUID: "uid", historyVersion: "v1", apiKey: "key")
+        }
+        _ = try await client.poll(url: URL(string: "/api/codex/pinduoduo/v2/replies/job")!,
+            expectedJobID: "job", customerUID: "uid", historyVersion: "v1", apiKey: "key")
+        XCTAssertEqual(transport.requests.count, 1)
+        XCTAssertEqual(transport.requests.first?.request.url?.absoluteString,
+            "https://grozziieget.zjweiting.com:8033/hongkong-codex-bridge/api/codex/pinduoduo/v2/replies/job?storeId=pinduoduo-default")
+    }
+
+    func testLegacyFrozenRequestWithUnknownServerDoesNotSubmit() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let question = message("middlePanel_list_q", .customer, "How?", seconds: 0)
+        let capture = try makeCapture(uid: "GZC-UNKNOWN", messages: [question], targets: [question.id])
+        let id = UUID()
+        _ = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: id, capture: capture)
+        let transport = RecordingV2Transport(responses: [])
+        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root, client: .init(transport: transport),
+            credentials: FixedV2Credential(value: "key"))
+        await XCTAssertThrowsErrorAsync { _ = try await generator.generate(jobID: id, capture: capture) }
+        XCTAssertTrue(transport.requests.isEmpty)
+        XCTAssertNil(try PinduoduoV2GenerationOutboxStore(rootDirectory: root).load(id)?.server)
+    }
+
     func testStatusUsesExactOriginHeaderAndReadinessFields() async throws {
         let transport = RecordingV2Transport(responses: [
             .success(response(status: 200, body: readyStatusJSON()))
         ])
-        let client = PinduoduoV2APIClient(transport: transport)
+        let client = PinduoduoV2APIClient(transport: transport, server: .singapore)
         let status = try await client.status(apiKey: "pdd-private", cacheLifetime: 0)
         XCTAssertTrue(status.contextEnabled)
         let request = try XCTUnwrap(transport.requests.first?.request)
@@ -846,7 +920,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
             .success(response(status: 202, body: acceptance)),
             .success(response(status: 200, body: completed))
         ])
-        let client = PinduoduoV2APIClient(transport: transport)
+        let client = PinduoduoV2APIClient(transport: transport, server: .singapore)
         let accepted = try await client.submit(record, apiKey: "key")
         let result = try await client.poll(
             url: URL(string: accepted.pollUrl)!, expectedJobID: hostedID,
@@ -878,7 +952,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
                 jobID: hostedID, uid: "GZC-401", historyVersion: record.historyVersion
             )))
         ])
-        let client = PinduoduoV2APIClient(transport: transport)
+        let client = PinduoduoV2APIClient(transport: transport, server: .singapore)
         let accepted = try await client.submit(record, apiKey: "key")
         _ = try await client.poll(
             url: try XCTUnwrap(URL(string: accepted.pollUrl)), expectedJobID: hostedID,
@@ -889,7 +963,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
     }
 
     func testPollURLStillRejectsDifferentOriginAndConflictingStore() async {
-        let client = PinduoduoV2APIClient(transport: RecordingV2Transport(responses: []))
+        let client = PinduoduoV2APIClient(transport: RecordingV2Transport(responses: []), server: .singapore)
         await XCTAssertThrowsErrorAsync {
             _ = try await client.poll(
                 url: URL(string: "https://evil.example/api/codex/pinduoduo/v2/replies/job?storeId=pinduoduo-default")!,
@@ -914,7 +988,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let transport = RecordingV2Transport(responses: [
             .success(response(status: 200, body: try JSONSerialization.data(withJSONObject: object)))
         ])
-        let client = PinduoduoV2APIClient(transport: transport)
+        let client = PinduoduoV2APIClient(transport: transport, server: .singapore)
         await XCTAssertThrowsErrorAsync {
             _ = try await client.poll(
                 url: URL(string: "https://grozziie.zjweiting.com:8035/api/codex/pinduoduo/v2/replies/job?storeId=pinduoduo-default")!,
@@ -929,7 +1003,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let digest = String(repeating: "b", count: 64)
         let receipt = PinduoduoV2GenerationReceipt(
             jobId: "job-delivery", platform: "pinduoduo", storeId: "pinduoduo-default",
-            customerUid: "GZC-600", historyVersion: "v1", resultDigest: digest
+            customerUid: "GZC-600", historyVersion: "v1", resultDigest: digest, server: .singapore
         )
         let transport = RecordingV2Transport(responses: [
             .failure(PinduoduoV2ClientError.transport("lost response")),
@@ -939,7 +1013,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
                 "actualSentText": "sent text", "recorded": true
             ]), mutateFromRequest: true))
         ])
-        let client = PinduoduoV2APIClient(transport: transport)
+        let client = PinduoduoV2APIClient(transport: transport, server: .hongkong)
         let credential = FixedV2Credential(value: "key")
         let recorder = PinduoduoV2DeliveryRecorder(rootDirectory: root, client: client, credentials: credential)
         try recorder.enqueueVerifiedSend(
@@ -949,6 +1023,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         await recorder.flushPending()
         let bodies = transport.requests.compactMap { $0.request.httpBody }
         XCTAssertEqual(bodies.count, 2)
+        XCTAssertTrue(transport.requests.allSatisfy { $0.request.url?.host == PinduoduoV2Server.singapore.origin.host })
         let first = try JSONDecoder().decode(PinduoduoV2DeliveryRequest.self, from: bodies[0])
         let second = try JSONDecoder().decode(PinduoduoV2DeliveryRequest.self, from: bodies[1])
         XCTAssertEqual(first, second)
@@ -960,7 +1035,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let digest = String(repeating: "c", count: 64)
         let receipt = PinduoduoV2GenerationReceipt(
             jobId: "job-transition", platform: "pinduoduo", storeId: "pinduoduo-default",
-            customerUid: "GZC-601", historyVersion: "v1", resultDigest: digest
+            customerUid: "GZC-601", historyVersion: "v1", resultDigest: digest, server: .singapore
         )
         let transport = RecordingV2Transport(responses: [
             .success(response(status: 200, body: json([
@@ -975,7 +1050,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
             ]), mutateFromRequest: true))
         ])
         let recorder = PinduoduoV2DeliveryRecorder(
-            rootDirectory: root, client: PinduoduoV2APIClient(transport: transport),
+            rootDirectory: root, client: PinduoduoV2APIClient(transport: transport, server: .singapore),
             credentials: FixedV2Credential(value: "key")
         )
         try recorder.enqueueUnknown(receipt: receipt, occurredAt: Date())
@@ -1000,7 +1075,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let capture = try makeCapture(uid: "GZC-700", messages: [
             message("middlePanel_list_q", .customer, "How?", seconds: 0)
         ], targets: ["middlePanel_list_q"])
-        let preview = try PinduoduoV2RequestBuilder(rootDirectory: root)
+        let preview = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .singapore)
             .freeze(localJobID: localID, capture: capture)
         let hostedID = "hosted-replayed"
         let pollURL = "https://grozziie.zjweiting.com:8035/api/codex/pinduoduo/v2/replies/\(hostedID)?storeId=pinduoduo-default"
@@ -1019,7 +1094,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
             )))
         ])
         let generator = PinduoduoV2ReplyGenerator(
-            rootDirectory: root, client: PinduoduoV2APIClient(transport: transport),
+            rootDirectory: root, client: PinduoduoV2APIClient(transport: transport, server: .singapore),
             credentials: FixedV2Credential(value: "key"), sleep: { _ in }
         )
         _ = try await generator.generate(jobID: localID, capture: capture)
@@ -1036,7 +1111,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let capture = try makeCapture(uid: "GZC-700", messages: [
             message("middlePanel_list_q", .customer, "How?", seconds: 0)
         ], targets: ["middlePanel_list_q"])
-        let preview = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: localID, capture: capture)
+        let preview = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .singapore).freeze(localJobID: localID, capture: capture)
         let hostedID = "hosted-replayed"
         var acceptance = [
             "jobId": hostedID, "status": "queued", "createdAt": "2026-11-14T00:00:00Z",
@@ -1056,7 +1131,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
                 jobID: hostedID, uid: "GZC-700", historyVersion: preview.historyVersion)))
         ])
         let generator = PinduoduoV2ReplyGenerator(rootDirectory: root,
-            client: PinduoduoV2APIClient(transport: transport),
+            client: PinduoduoV2APIClient(transport: transport, server: .singapore),
             credentials: FixedV2Credential(value: "key"), sleep: { _ in })
 
         _ = try await generator.generate(jobID: localID, capture: capture)
@@ -1089,10 +1164,12 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
             )))
         ])
         let generator = PinduoduoV2ReplyGenerator(
-            rootDirectory: root, client: PinduoduoV2APIClient(transport: transport),
+            rootDirectory: root, client: PinduoduoV2APIClient(transport: transport, server: .hongkong),
             credentials: FixedV2Credential(value: "key"), sleep: { _ in }
         )
-        _ = try await generator.generate(jobID: localID, capture: capture)
+        let result = try await generator.generate(jobID: localID, capture: capture)
+        XCTAssertEqual(result.hostedGeneration?.server, .singapore)
+        XCTAssertEqual(transport.requests.first?.request.url?.host, PinduoduoV2Server.singapore.origin.host)
         XCTAssertEqual(transport.requests.count, 1)
         XCTAssertEqual(transport.requests[0].request.httpMethod, "GET")
         XCTAssertTrue(transport.requests[0].request.url!.path.hasSuffix("/replies/hosted-existing"))
@@ -1105,7 +1182,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let question = message("middlePanel_list_q", .customer, "How?", seconds: 0)
         let capture = try makeCapture(uid: "GZC-701", messages: [question], targets: [question.id])
         let store = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
-        var record = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: localID, capture: capture)
+        var record = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .singapore).freeze(localJobID: localID, capture: capture)
         record.hostedJobID = "hosted-existing"
         record.pollURL = "/api/codex/pinduoduo/v2/replies/hosted-existing"
         record.phase = .accepted
@@ -1114,7 +1191,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
             .success(response(status: 200, body: json(["jobId": "hosted-existing", "status": "recovery_required"]))),
             .success(response(status: 200, body: completedJSON(jobID: "hosted-existing", uid: capture.uid, historyVersion: record.historyVersion)))
         ])
-        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root, client: PinduoduoV2APIClient(transport: transport),
+        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root, client: PinduoduoV2APIClient(transport: transport, server: .singapore),
             credentials: FixedV2Credential(value: "key"), sleep: { _ in })
         do {
             _ = try await generator.generate(jobID: localID, capture: capture)
@@ -1137,13 +1214,13 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
             message("middlePanel_list_q", .customer, "How?", seconds: 0)
         ], targets: ["middlePanel_list_q"])
         let store = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
-        var record = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: localID, capture: capture)
+        var record = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .singapore).freeze(localJobID: localID, capture: capture)
         record.hostedJobID = "hosted-existing"
         record.pollURL = "/api/codex/pinduoduo/v2/replies/hosted-existing"
         record.phase = .accepted
         try store.save(record)
         let transport = RecordingV2Transport(responses: [.success(response(status: 410, body: Data()))])
-        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root, client: PinduoduoV2APIClient(transport: transport),
+        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root, client: PinduoduoV2APIClient(transport: transport, server: .singapore),
             credentials: FixedV2Credential(value: "key"), sleep: { _ in })
         for _ in 0..<2 {
             do {

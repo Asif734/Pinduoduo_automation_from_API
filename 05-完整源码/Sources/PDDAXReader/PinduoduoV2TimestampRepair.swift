@@ -17,12 +17,12 @@ enum PinduoduoV2TimestampRepair {
         let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: original.requestJSON)
         guard request.media.isEmpty, request.customerUid == job.uid,
               Set(request.targetMessageIds) == job.capture.batch?.customerMessageIDs else { return nil }
-        let ledger = try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: job.uid).snapshot()
+        let ledger = try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: job.uid, server: original.boundServer).snapshot()
         var canonical: [String: PinduoduoV2Message] = [:]
         var changedTimestamp = false
         for message in request.messages {
             guard let fingerprint = ledger.messages[message.id], message.mediaIds.isEmpty else { return nil }
-            let candidates = try store.synchronizedMessageCandidates(id: message.id, fingerprint: fingerprint, customerUID: job.uid)
+            let candidates = try store.synchronizedMessageCandidates(id: message.id, fingerprint: fingerprint, customerUID: job.uid, server: original.boundServer)
                 .filter { $0.role == message.role && $0.text == message.text && $0.mediaIds.isEmpty }
             guard candidates.count == 1, let proven = candidates.first else { return nil }
             canonical[message.id] = proven
@@ -36,7 +36,7 @@ enum PinduoduoV2TimestampRepair {
             String(hex[hex.index(hex.startIndex, offsetBy: range.lowerBound)..<hex.index(hex.startIndex, offsetBy: range.upperBound)])
         }
         let id = UUID(uuidString: parts.joined(separator: "-"))!
-        let corrected = try PinduoduoV2RequestBuilder(rootDirectory: root)
+        let corrected = try PinduoduoV2RequestBuilder(rootDirectory: root, server: original.boundServer)
             .freeze(localJobID: id, capture: job.capture)
         let newRequest = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: corrected.requestJSON)
         guard corrected.files.isEmpty, newRequest.media.isEmpty,

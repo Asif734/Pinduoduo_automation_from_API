@@ -3,6 +3,32 @@ import XCTest
 
 @MainActor
 final class AutoReplyViewModelTests: XCTestCase {
+    func testServerSelectionPersistsAndCannotChangeWhileStarting() async {
+        let defaults = UserDefaults.standard
+        let key = PinduoduoV2Server.preferenceKey
+        let original = defaults.object(forKey: key)
+        defer { defaults.set(original, forKey: key) }
+        defaults.removeObject(forKey: key)
+        let runtime = FakeAutoReplyRuntime()
+        let gate = AsyncPrewarmGate()
+        let model = AutoReplyViewModel(runtime: runtime,
+            sessionLock: FakeAutoReplyLock(acquireResult: true), permissionCheck: { true },
+            screenRecordingPermissionCheck: { true }, axNotificationListener: FakeAXNotificationListener(),
+            startupPrewarm: { try await gate.wait() })
+        XCTAssertEqual(model.selectedServer, .hongkong)
+        model.changeServer(.singapore)
+        XCTAssertEqual(PinduoduoV2Server.selected, .singapore)
+        XCTAssertEqual(AutoReplyViewModel(runtime: FakeAutoReplyRuntime()).selectedServer, .singapore)
+        model.start()
+        await Task.yield()
+        XCTAssertFalse(model.canChangeServer)
+        model.changeServer(.hongkong)
+        XCTAssertEqual(model.selectedServer, .singapore)
+        model.stop()
+        await gate.release()
+        XCTAssertTrue(model.canChangeServer)
+    }
+
     func testStopDuringPendingStartupCancelsStartAndUpdatesBothControlStates() async {
         let runtime = FakeAutoReplyRuntime()
         let gate = AsyncPrewarmGate()

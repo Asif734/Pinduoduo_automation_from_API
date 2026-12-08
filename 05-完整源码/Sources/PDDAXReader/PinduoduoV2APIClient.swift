@@ -81,16 +81,26 @@ private actor PinduoduoV2StatusCache {
 
 struct PinduoduoV2APIClient: Sendable {
     let transport: any PinduoduoV2Transporting
+    private(set) var server: PinduoduoV2Server
     private let uploadGate: PinduoduoV2UploadGate
-    private let statusCache: PinduoduoV2StatusCache
+    private let hongkongStatus = PinduoduoV2StatusCache()
+    private let singaporeStatus = PinduoduoV2StatusCache()
+    private var statusCache: PinduoduoV2StatusCache { server == .hongkong ? hongkongStatus : singaporeStatus }
 
     init(
         transport: any PinduoduoV2Transporting = PinduoduoV2URLSessionTransport(),
-        maximumConcurrentUploads: Int = 2
+        maximumConcurrentUploads: Int = 2,
+        server: PinduoduoV2Server = .hongkong
     ) {
         self.transport = transport
+        self.server = server
         uploadGate = PinduoduoV2UploadGate(limit: maximumConcurrentUploads)
-        statusCache = PinduoduoV2StatusCache()
+    }
+
+    func routed(to server: PinduoduoV2Server) -> Self {
+        var client = self
+        client.server = server
+        return client
     }
 
     func status(apiKey: String, cacheLifetime: TimeInterval = 60, now: Date = Date()) async throws -> PinduoduoV2StatusResponse {
@@ -211,7 +221,7 @@ struct PinduoduoV2APIClient: Sendable {
             throw PinduoduoV2ClientError.invalidResponse("Invalid Pinduoduo V2 acceptance fields: \(rejected.joined(separator: ","))")
         }
         guard !value.pollUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let poll = URL(string: value.pollUrl, relativeTo: PinduoduoV2Configuration.origin) else {
+              let poll = URL(string: value.pollUrl, relativeTo: server.origin) else {
             throw PinduoduoV2ClientError.invalidResponse("Invalid Pinduoduo V2 acceptance fields: pollUrl")
         }
         _ = try canonicalPollURL(poll, expectedJobID: value.jobId)
@@ -251,7 +261,7 @@ struct PinduoduoV2APIClient: Sendable {
         let url: URL
         if suppliedURL.scheme == nil,
            let resolved = URL(string: suppliedURL.relativeString,
-                              relativeTo: PinduoduoV2Configuration.origin)?.absoluteURL {
+                              relativeTo: server.origin)?.absoluteURL {
             url = resolved
         } else {
             url = suppliedURL.absoluteURL
@@ -261,14 +271,15 @@ struct PinduoduoV2APIClient: Sendable {
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let expectedPath = "/api/codex/pinduoduo/v2/replies/\(expectedJobID)"
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let bridgePath = "hongkong-codex-bridge/" + expectedPath
         let storeValues = components?.queryItems?
             .filter { $0.name == "storeId" }
             .compactMap(\.value) ?? []
         guard url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == PinduoduoV2Configuration.origin.host?.lowercased(),
-              url.port == PinduoduoV2Configuration.origin.port,
+              url.host?.lowercased() == server.origin.host?.lowercased(),
+              url.port == server.origin.port,
               url.user == nil, url.password == nil, url.fragment == nil,
-              normalizedPath == expectedPath,
+              normalizedPath == expectedPath || (server == .hongkong && normalizedPath == bridgePath),
               storeValues.isEmpty || storeValues.allSatisfy({ $0 == PinduoduoV2Configuration.storeID }) else {
             throw PinduoduoV2ClientError.invalidResponse("Poll URL escaped the authorized Pinduoduo V2 origin or scope")
         }
@@ -280,7 +291,7 @@ struct PinduoduoV2APIClient: Sendable {
     }
 
     private func endpoint(_ relative: String, query: [String: String] = [:]) throws -> URL {
-        var components = URLComponents(url: PinduoduoV2Configuration.baseURL.appendingPathComponent(relative),
+        var components = URLComponents(url: server.baseURL.appendingPathComponent(relative),
                                        resolvingAgainstBaseURL: false)
         if !query.isEmpty {
             components?.queryItems = query.sorted(by: { $0.key < $1.key }).map { URLQueryItem(name: $0.key, value: $0.value) }

@@ -1211,7 +1211,8 @@ final class AutoReplyScheduler: ObservableObject {
                 let id = UUID(uuidString: parts.joined(separator: "-"))!
                 // Freeze validates synchronized bodies, media bytes and the
                 // complete target text locally; it performs no network calls.
-                _ = try PinduoduoV2RequestBuilder(rootDirectory: store.rootDirectory, now: now)
+                _ = try PinduoduoV2RequestBuilder(rootDirectory: store.rootDirectory, now: now,
+                    server: (generator as? PinduoduoV2ReplyGenerator)?.currentServer())
                     .freeze(localJobID: id, capture: capture)
                 if !state.jobs.contains(where: { $0.id == id }) {
                     state.nextSequence += 1

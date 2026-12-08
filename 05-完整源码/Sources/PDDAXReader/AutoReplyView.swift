@@ -148,6 +148,21 @@ struct AutoReplyView: View {
                         }
                         .disabled(model.canStop)
                         .accessibilityIdentifier("hosted-api-key")
+                        Menu("Server") {
+                            ForEach(PinduoduoV2Server.allCases, id: \.self) { server in
+                                Button {
+                                    model.changeServer(server)
+                                } label: {
+                                    if server == model.selectedServer {
+                                        Label(server.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(server.label)
+                                    }
+                                }
+                            }
+                        }
+                        .disabled(!model.canChangeServer)
+                        .accessibilityIdentifier("hosted-server")
                         Button {
                             transferExclusionsDraft = transferExclusions
                             showingTransferExclusions = true
@@ -196,7 +211,7 @@ struct AutoReplyView: View {
                             ))
                         }
                     }
-                    Text(BilingualText.lines("托管 API：\(model.codexExecutablePath ?? "不可用")", "Hosted API: \(model.codexExecutablePath ?? "Unavailable")"))
+                    Text(BilingualText.lines("托管 API：\(model.selectedServer.baseURL.absoluteString)", "Hosted API: \(model.selectedServer.baseURL.absoluteString)"))
                     Text(BilingualText.lines("范围：pinduoduo-default · 服务端管理客户历史与生成会话", "Scope: pinduoduo-default · server-managed customer history and generation sessions"))
                     if let diagnostic = model.latestKnowledgeDiagnostic {
                         let summary = BilingualText.split(AutoReplyProgressPresentation.knowledgeSummary(diagnostic))

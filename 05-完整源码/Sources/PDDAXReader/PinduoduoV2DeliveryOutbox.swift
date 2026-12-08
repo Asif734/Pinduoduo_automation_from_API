@@ -14,16 +14,19 @@ private struct PinduoduoV2DeliveryOutboxRecord: Codable, Equatable {
     let createdAt: Date
     var acknowledgedAt: Date?
     var attempts: Int
+    var server: PinduoduoV2Server? = nil
 }
 
 final class PinduoduoV2DeliveryOutboxStore: @unchecked Sendable {
     private let directory: URL
+    private let generationOutbox: PinduoduoV2GenerationOutboxStore
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let lock = NSLock()
 
     init(rootDirectory: URL) {
         directory = rootDirectory.appendingPathComponent("pinduoduo-v2-delivery-outbox", isDirectory: true)
+        generationOutbox = PinduoduoV2GenerationOutboxStore(rootDirectory: rootDirectory)
         encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -35,9 +38,16 @@ final class PinduoduoV2DeliveryOutboxStore: @unchecked Sendable {
                                   status: PinduoduoV2DeliveryStatus, text: String?,
                                   occurredAt: Date) throws -> PinduoduoV2DeliveryOutboxRecord {
         try locked {
-            let url = recordURL(jobID: receipt.jobId, digest: receipt.resultDigest, status: status)
+            let url = recordURL(jobID: receipt.jobId, digest: receipt.resultDigest, status: status, server: receipt.server)
             if FileManager.default.fileExists(atPath: url.path) {
                 return try decoder.decode(PinduoduoV2DeliveryOutboxRecord.self, from: Data(contentsOf: url))
+            }
+            if let server = receipt.server {
+                let legacyURL = recordURL(jobID: receipt.jobId, digest: receipt.resultDigest, status: status, server: nil)
+                if FileManager.default.fileExists(atPath: legacyURL.path),
+                   try generationOutbox.serverForDelivery(jobID: receipt.jobId, digest: receipt.resultDigest) == server {
+                    return try decoder.decode(PinduoduoV2DeliveryOutboxRecord.self, from: Data(contentsOf: legacyURL))
+                }
             }
             if status == .sent, text?.isEmpty != false || (text?.count ?? 0) > 10_000 {
                 throw PinduoduoV2ClientError.invalidRequest("Actual sent text cannot be represented by the delivery contract")
@@ -57,7 +67,7 @@ final class PinduoduoV2DeliveryOutboxStore: @unchecked Sendable {
                 ),
                 createdAt: Date(),
                 acknowledgedAt: nil,
-                attempts: 0
+                attempts: 0, server: receipt.server
             )
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try encoder.encode(record).write(to: url, options: .atomic)
@@ -69,7 +79,7 @@ final class PinduoduoV2DeliveryOutboxStore: @unchecked Sendable {
         try locked {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try encoder.encode(record).write(
-                to: recordURL(jobID: record.jobID, digest: record.body.resultDigest, status: record.body.status),
+                to: recordURL(jobID: record.jobID, digest: record.body.resultDigest, status: record.body.status, server: record.server),
                 options: .atomic
             )
         }
@@ -87,8 +97,8 @@ final class PinduoduoV2DeliveryOutboxStore: @unchecked Sendable {
         }
     }
 
-    private func recordURL(jobID: String, digest: String, status: PinduoduoV2DeliveryStatus) -> URL {
-        let material = "\(jobID)|\(digest)|\(status.rawValue)"
+    private func recordURL(jobID: String, digest: String, status: PinduoduoV2DeliveryStatus, server: PinduoduoV2Server?) -> URL {
+        let material = "\(jobID)|\(digest)|\(status.rawValue)" + (server.map { "|\($0.rawValue)" } ?? "")
         let name = SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
         return directory.appendingPathComponent(name + ".json")
     }
@@ -119,8 +129,12 @@ struct PinduoduoV2DeliveryRecorder: PinduoduoV2DeliveryRecording, Sendable {
 
     func enqueueVerifiedSend(receipt: PinduoduoV2GenerationReceipt, actualSentText: String,
                              serviceMessageID: String, occurredAt: Date) throws {
-        try PinduoduoV2HistoryLedger(rootDirectory: historyRoot, customerUID: receipt.customerUid)
-            .suppressDeliveredServiceMessage(serviceMessageID)
+        let server = try receipt.server ?? PinduoduoV2GenerationOutboxStore(rootDirectory: historyRoot)
+            .serverForDelivery(jobID: receipt.jobId, digest: receipt.resultDigest)
+        if let server {
+            try PinduoduoV2HistoryLedger(rootDirectory: historyRoot, customerUID: receipt.customerUid, server: server)
+                .suppressDeliveredServiceMessage(serviceMessageID)
+        }
         _ = try store.loadOrCreate(receipt: receipt, status: .sent, text: actualSentText,
                                    occurredAt: occurredAt)
     }
@@ -139,11 +153,13 @@ struct PinduoduoV2DeliveryRecorder: PinduoduoV2DeliveryRecording, Sendable {
     }
 
     private func submit(_ original: PinduoduoV2DeliveryOutboxRecord) async throws {
+        guard let server = try original.server ?? PinduoduoV2GenerationOutboxStore(rootDirectory: historyRoot)
+            .serverForDelivery(jobID: original.jobID, digest: original.body.resultDigest) else { return }
         var record = original
         record.attempts += 1
         try store.save(record)
         let key = try credentials.apiKey()
-        _ = try await client.acknowledgeDelivery(jobID: record.jobID, body: record.body, apiKey: key)
+        _ = try await client.routed(to: server).acknowledgeDelivery(jobID: record.jobID, body: record.body, apiKey: key)
         record.acknowledgedAt = Date()
         try store.save(record)
     }

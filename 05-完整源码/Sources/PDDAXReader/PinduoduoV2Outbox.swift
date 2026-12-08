@@ -35,6 +35,11 @@ struct PinduoduoV2GenerationOutboxRecord: Codable, Equatable, Sendable {
     var pollURL: String?
     var result: PinduoduoV2GenerationReceipt?
     var lastErrorCode: String?
+    var server: PinduoduoV2Server? = nil
+
+    var boundServer: PinduoduoV2Server? {
+        server ?? PinduoduoV2Server.fromPollURL(pollURL)
+    }
 
     var hasInvalidMediaBindings: Bool {
         guard let request = try? JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: requestJSON) else { return false }
@@ -104,7 +109,8 @@ final class PinduoduoV2GenerationOutboxStore: @unchecked Sendable {
     func synchronizedMessageCandidates(
         id: String,
         fingerprint: String,
-        customerUID: String
+        customerUID: String,
+        server: PinduoduoV2Server? = nil
     ) throws -> [PinduoduoV2Message] {
         try locked {
             guard fileManager.fileExists(atPath: rootDirectory.path) else { return [] }
@@ -119,6 +125,7 @@ final class PinduoduoV2GenerationOutboxStore: @unchecked Sendable {
                 guard let data = try? Data(contentsOf: url),
                       let record = try? decoder.decode(PinduoduoV2GenerationOutboxRecord.self, from: data),
                       record.customerUid == customerUID,
+                      record.boundServer == server,
                       record.messageFingerprints[id] == fingerprint,
                       let request = try? JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: record.requestJSON),
                       request.customerUid == customerUID,
@@ -129,6 +136,20 @@ final class PinduoduoV2GenerationOutboxStore: @unchecked Sendable {
                 if seen.insert(key).inserted { result.append(message) }
             }
             return result
+        }
+    }
+
+    func serverForDelivery(jobID: String, digest: String) throws -> PinduoduoV2Server? {
+        try locked {
+            guard fileManager.fileExists(atPath: rootDirectory.path) else { return nil }
+            let files = try fileManager.contentsOfDirectory(at: rootDirectory, includingPropertiesForKeys: nil)
+            let servers = Set(files.filter { $0.pathExtension == "json" }.compactMap { url -> PinduoduoV2Server? in
+                guard let data = try? Data(contentsOf: url),
+                      let record = try? decoder.decode(PinduoduoV2GenerationOutboxRecord.self, from: data),
+                      record.result?.jobId == jobID, record.result?.resultDigest == digest else { return nil }
+                return record.boundServer
+            })
+            return servers.count == 1 ? servers.first : nil
         }
     }
 
@@ -173,10 +194,11 @@ final class PinduoduoV2HistoryLedger: @unchecked Sendable {
     private let fileManager: FileManager
     private let lock = NSLock()
 
-    init(rootDirectory: URL, customerUID: String, fileManager: FileManager = .default) {
+    init(rootDirectory: URL, customerUID: String, fileManager: FileManager = .default, server: PinduoduoV2Server? = nil) {
         let digest = SHA256.hash(data: Data(customerUID.utf8)).map { String(format: "%02x", $0) }.joined()
-        url = rootDirectory.appendingPathComponent("pinduoduo-v2-history-ledger", isDirectory: true)
-            .appendingPathComponent(String(digest.prefix(40)) + ".json")
+        let directory = rootDirectory.appendingPathComponent("pinduoduo-v2-history-ledger", isDirectory: true)
+        let scoped = server.map { directory.appendingPathComponent($0.rawValue, isDirectory: true) } ?? directory
+        url = scoped.appendingPathComponent(String(digest.prefix(40)) + ".json")
         self.fileManager = fileManager
     }
 
@@ -286,9 +308,12 @@ struct PinduoduoV2RequestBuilder: Sendable {
     let rootDirectory: URL
     let now: @Sendable () -> Date
 
-    init(rootDirectory: URL, now: @escaping @Sendable () -> Date = { Date() }) {
+    let server: PinduoduoV2Server?
+
+    init(rootDirectory: URL, now: @escaping @Sendable () -> Date = { Date() }, server: PinduoduoV2Server? = nil) {
         self.rootDirectory = rootDirectory
         self.now = now
+        self.server = server
     }
 
     func freeze(localJobID: UUID, capture: AutoReplyCapture) throws -> PinduoduoV2GenerationOutboxRecord {
@@ -316,7 +341,7 @@ struct PinduoduoV2RequestBuilder: Sendable {
             )
         }
         */
-        let ledger = PinduoduoV2HistoryLedger(rootDirectory: rootDirectory, customerUID: capture.uid)
+        let ledger = PinduoduoV2HistoryLedger(rootDirectory: rootDirectory, customerUID: capture.uid, server: server)
         let synchronized = try ledger.snapshot()
         let futureLimit = requestTime.addingTimeInterval(5 * 60)
 
@@ -373,7 +398,7 @@ struct PinduoduoV2RequestBuilder: Sendable {
                 let candidates = try outbox.synchronizedMessageCandidates(
                     id: message.id,
                     fingerprint: old,
-                    customerUID: capture.uid
+                    customerUID: capture.uid, server: server
                 )
                 guard let recovered = candidates.first(where: { candidate in
                     guard candidate.role == role else { return false }
@@ -551,7 +576,7 @@ struct PinduoduoV2RequestBuilder: Sendable {
             messageFingerprints: selectedFingerprints,
             mediaFingerprints: mediaFingerprints,
             createdAt: now(),
-            phase: .frozen
+            phase: .frozen, server: server
         )
         try outbox.save(record)
         let speechRows = selected.filter { transcriptIDs.contains($0.id) }
