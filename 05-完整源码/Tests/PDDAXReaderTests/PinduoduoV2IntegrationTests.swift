@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import XCTest
 @testable import PDDAXReader
 
@@ -339,7 +340,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let frame = root.appendingPathComponent("frame.jpg")
-        try Data([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).write(to: frame)
+        try encodedMediaFixture().write(to: frame)
         let video = PDDChatMessage(id: "pending-video", sender: .customer, content: "[视频]",
             displayTime: nil, kind: .video, capturedAt: Date().addingTimeInterval(-10))
         let question = message("question", .customer, "The printer feeds blank paper", seconds: 0)
@@ -365,7 +366,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let frame = root.appendingPathComponent("frame.jpg")
-        try Data([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).write(to: frame)
+        try encodedMediaFixture().write(to: frame)
         var capture = try makeCapture(uid: "speech-customer", messages: [
             videoMessage("video-one"), videoMessage("video-two")
         ], targets: ["video-one", "video-two"])
@@ -607,13 +608,109 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         XCTAssertEqual(first.idempotencyKey, jobID.uuidString.lowercased())
     }
 
+    func testOversizedMediaFreezesBelowByteLimitsWithoutChangingOriginals() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try encodedMediaFixture(side: 1152)
+        XCTAssertGreaterThan(source.count, 250_000)
+        let url = root.appendingPathComponent("source.jpg")
+        try source.write(to: url)
+        let photo = PDDChatMessage(id: "photo", sender: .customer, content: "[图片]",
+            displayTime: nil, kind: .image, capturedAt: Date())
+        let video = videoMessage("movie")
+        var capture = try makeCapture(uid: "compressed", messages: [photo, video], targets: [photo.id, video.id])
+        capture.imageAttachments = [.init(messageID: photo.id, sourceURL: url, localURL: url,
+            mimeType: "image/jpeg", byteCount: source.count, sha256: sha256(source))]
+        capture.videoAttachments = [speechVideo(video.id, frame: url)]
+        let builder = PinduoduoV2RequestBuilder(rootDirectory: root)
+        let id = UUID()
+        let record = try builder.freeze(localJobID: id, capture: capture)
+        let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: record.requestJSON)
+        XCTAssertEqual(request.media.map(\.messageId), [photo.id, video.id])
+        XCTAssertEqual(request.media.last?.timestampMs, 1_000)
+        for (file, limit) in zip(record.files, [250_000, 100_000]) {
+            let bytes = try Data(contentsOf: URL(fileURLWithPath: file.path))
+            XCTAssertLessThan(bytes.count, limit)
+            XCTAssertEqual(file.byteCount, bytes.count)
+            XCTAssertEqual(file.sha256, sha256(bytes))
+        }
+        XCTAssertEqual(try Data(contentsOf: url), source)
+        let replay = try builder.freeze(localJobID: id, capture: capture)
+        XCTAssertEqual(replay.requestJSON, record.requestJSON)
+        XCTAssertEqual(replay.idempotencyKey, record.idempotencyKey)
+        XCTAssertEqual(replay.files, record.files)
+
+        try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: capture.uid)
+            .markAccepted(messages: record.messageFingerprints, media: record.mediaFingerprints)
+        let followup = message("followup", .customer, "What does the photo show?", seconds: 3)
+        var next = try makeCapture(uid: capture.uid, messages: [photo, video, followup], targets: [followup.id])
+        next.imageAttachments = capture.imageAttachments
+        let followupRecord = try builder.freeze(localJobID: UUID(), capture: next)
+        let followupRequest = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: followupRecord.requestJSON)
+        XCTAssertEqual(followupRequest.referencedMediaIds, [request.media[0].id])
+        XCTAssertTrue(followupRecord.files.isEmpty)
+    }
+
+    func testFrozenUploadRejectsExactSizeLimitsBeforeCallingEitherServer() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try encodedMediaFixture()
+        let url = root.appendingPathComponent("source.jpg")
+        try source.write(to: url)
+        let photo = PDDChatMessage(id: "photo", sender: .customer, content: "[图片]",
+            displayTime: nil, kind: .image, capturedAt: Date())
+        let video = videoMessage("movie")
+        var capture = try makeCapture(uid: "old-large-files", messages: [photo, video], targets: [photo.id, video.id])
+        capture.imageAttachments = [.init(messageID: photo.id, sourceURL: url, localURL: url,
+            mimeType: "image/jpeg", byteCount: source.count, sha256: sha256(source))]
+        capture.videoAttachments = [speechVideo(video.id, frame: url)]
+        let record = try PinduoduoV2RequestBuilder(rootDirectory: root).freeze(localJobID: UUID(), capture: capture)
+        for file in record.files {
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: file.path)), source)
+        }
+        for (offset, limit) in [250_000, 100_000].enumerated() {
+            let frozen = URL(fileURLWithPath: record.files[offset].path)
+            try (source + Data(repeating: 0, count: limit - source.count)).write(to: frozen)
+            for server in PinduoduoV2Server.allCases {
+                let transport = RecordingV2Transport(responses: [])
+                let client = PinduoduoV2APIClient(transport: transport, server: server)
+                do {
+                    _ = try await client.submit(record, apiKey: "key")
+                    XCTFail("Oversized attachment reached upload")
+                } catch let error as PinduoduoV2ClientError {
+                    XCTAssertTrue(error.localizedDescription.contains("under \(limit) bytes"))
+                }
+                XCTAssertTrue(transport.requests.isEmpty)
+            }
+            try source.write(to: frozen)
+        }
+    }
+
+    private func encodedMediaFixture(side: Int = 8, type: String = "public.jpeg") throws -> Data {
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+            bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt32.self)
+        var seed: UInt32 = 77
+        for i in 0..<(side * side) {
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            pixels[i] = seed
+        }
+        let bytes = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, type as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try XCTUnwrap(canvas.makeImage()),
+            [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return bytes as Data
+    }
+
     func testImageAndVideoFramesUseOrderedMultipartManifest() throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let imageURL = root.appendingPathComponent("image.png")
         let frameURL = root.appendingPathComponent("frame.jpg")
-        let imageData = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
-        let frameData = Data([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+        let imageData = try encodedMediaFixture(type: "public.png")
+        let frameData = try encodedMediaFixture()
         try imageData.write(to: imageURL)
         try frameData.write(to: frameURL)
         var capture = try makeCapture(uid: "GZC-200", messages: [
@@ -647,7 +744,7 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let imageURL = root.appendingPathComponent("photo.jpg")
-        let bytes = Data([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+        let bytes = try encodedMediaFixture()
         try bytes.write(to: imageURL)
         let photo = PDDChatMessage(id: "photo", sender: .customer, content: "[图片]",
             displayTime: nil, kind: .image, capturedAt: Date())
@@ -1144,13 +1241,18 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         XCTAssertFalse(log.contains("sensitive-response-value"))
     }
 
-    func testKnownJobRestartPollsOriginalWithoutStatusOrNewPost() async throws {
+    func testKnownJobRestartPollsOriginalEvenWithMissingFrozenFile() async throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let localID = UUID()
-        let capture = try makeCapture(uid: "GZC-701", messages: [
-            message("middlePanel_list_q", .customer, "How?", seconds: 0)
-        ], targets: ["middlePanel_list_q"])
+        let photo = PDDChatMessage(id: "photo", sender: .customer, content: "[图片]",
+            displayTime: nil, kind: .image, capturedAt: Date(timeIntervalSince1970: 100))
+        var capture = try makeCapture(uid: "GZC-701", messages: [photo], targets: [photo.id])
+        let source = try encodedMediaFixture()
+        let url = root.appendingPathComponent("source.jpg")
+        try source.write(to: url)
+        capture.imageAttachments = [.init(messageID: photo.id, sourceURL: url, localURL: url,
+            mimeType: "image/jpeg", byteCount: source.count, sha256: sha256(source))]
         let outbox = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
         var record = try PinduoduoV2RequestBuilder(rootDirectory: root)
             .freeze(localJobID: localID, capture: capture)
@@ -1158,6 +1260,8 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         record.pollURL = "https://grozziie.zjweiting.com:8035/api/codex/pinduoduo/v2/replies/hosted-existing?storeId=pinduoduo-default"
         record.phase = .accepted
         try outbox.save(record)
+        let frozen = try XCTUnwrap(record.files.first)
+        try FileManager.default.removeItem(atPath: frozen.path)
         let transport = RecordingV2Transport(responses: [
             .success(response(status: 200, body: completedJSON(
                 jobID: "hosted-existing", uid: "GZC-701", historyVersion: record.historyVersion

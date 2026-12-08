@@ -54,10 +54,10 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
             record.server = server
             try store.save(record)
         }
-        try validateFrozenFiles(record.files)
         let deadline = now().addingTimeInterval(overallWait)
 
         if record.hostedJobID == nil {
+            try validateFrozenFiles(record.files)
             _ = try await retryUndecodableResponse(jobID: jobID, uid: capture.uid, deadline: deadline) {
                 try await client.status(apiKey: key, now: now())
             }

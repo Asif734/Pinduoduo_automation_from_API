@@ -296,7 +296,8 @@ final class PDDImageTextInputTests: XCTestCase {
             .markAccepted(messages: accepted.messageFingerprints, media: [:])
         let changed = message("service", sender: .service, text: "已读\n操作说明\n后续说明")
         var value = try capture([changed, old, message("photo", text: "[图片]", kind: .image), message("caption", text: "这个怎样设置时间？")], targets: ["photo", "caption"])
-        let data = Data([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,1,2,3])
+        let data = try XCTUnwrap(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4X68AAAQfAZ9wXyIEAAAAAElFTkSuQmCC"))
         let photo = root.appendingPathComponent("photo.png"); try data.write(to: photo)
         value.imageAttachments = [.init(messageID: "photo", sourceURL: photo, localURL: photo,
             mimeType: "image/png", byteCount: data.count, sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())]

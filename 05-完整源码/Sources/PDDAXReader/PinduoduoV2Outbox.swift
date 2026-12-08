@@ -489,15 +489,13 @@ struct PinduoduoV2RequestBuilder: Sendable {
         var mediaFingerprints: [String: String] = [:]
 
         for image in capture.imageAttachments {
-            let mediaID = Self.stableID(prefix: "image", material: "\(image.messageID)|\(image.sha256)")
-            guard selectedIDs.contains(image.messageID)
-                || (synchronized.messages[image.messageID] != nil && synchronized.media[mediaID] != nil
-                    && historyByID[image.messageID]?.sender == .customer) else { continue }
-            let fingerprint = "\(image.messageID)|image|\(image.sha256)|\(image.mimeType.lowercased())"
+            let upload = selectedIDs.contains(image.messageID)
+            guard upload || (synchronized.messages[image.messageID] != nil
+                && historyByID[image.messageID]?.sender == .customer) else { continue }
             try appendMedia(
-                id: mediaID, messageID: image.messageID, kind: .image, label: "customer image",
+                messageID: image.messageID, kind: .image, label: "customer image",
                 timestampMs: nil, sourceURL: image.localURL, declaredMIME: image.mimeType,
-                declaredSHA256: image.sha256, fingerprint: fingerprint,
+                declaredSHA256: image.sha256, upload: upload,
                 synchronized: synchronized.media, mediaDirectory: mediaDirectory,
                 manifest: &manifest, files: &files, references: &referencedMediaIDs,
                 idsByMessage: &mediaIDsByMessage, fingerprints: &mediaFingerprints
@@ -506,15 +504,11 @@ struct PinduoduoV2RequestBuilder: Sendable {
         for video in capture.videoAttachments where selectedIDs.contains(video.messageID) {
             for frame in video.frames.sorted(by: { $0.timestampSeconds < $1.timestampSeconds }) {
                 let timestamp = Int((frame.timestampSeconds * 1_000).rounded())
-                let data = try Data(contentsOf: frame.localURL, options: [.mappedIfSafe])
-                let digest = Self.sha256(data)
-                let mediaID = Self.stableID(prefix: "frame", material: "\(video.messageID)|\(timestamp)|\(digest)")
-                let fingerprint = "\(video.messageID)|frame|\(timestamp)|\(digest)|image/jpeg"
                 try appendMedia(
-                    id: mediaID, messageID: video.messageID, kind: .frame,
+                    messageID: video.messageID, kind: .frame,
                     label: String(format: "video frame %.3fs", frame.timestampSeconds),
                     timestampMs: timestamp, sourceURL: frame.localURL, declaredMIME: "image/jpeg",
-                    declaredSHA256: digest, fingerprint: fingerprint,
+                    declaredSHA256: nil, upload: true,
                     synchronized: synchronized.media, mediaDirectory: mediaDirectory,
                     manifest: &manifest, files: &files, references: &referencedMediaIDs,
                     idsByMessage: &mediaIDsByMessage, fingerprints: &mediaFingerprints
@@ -589,15 +583,14 @@ struct PinduoduoV2RequestBuilder: Sendable {
     }
 
     private func appendMedia(
-        id: String,
         messageID: String,
         kind: PinduoduoV2MediaKind,
         label: String,
         timestampMs: Int?,
         sourceURL: URL,
         declaredMIME: String,
-        declaredSHA256: String,
-        fingerprint: String,
+        declaredSHA256: String?,
+        upload: Bool,
         synchronized: [String: String],
         mediaDirectory: URL,
         manifest: inout [PinduoduoV2Media],
@@ -606,27 +599,50 @@ struct PinduoduoV2RequestBuilder: Sendable {
         idsByMessage: inout [String: [String]],
         fingerprints: inout [String: String]
     ) throws {
-        if let old = synchronized[id] {
-            guard old == fingerprint else {
-                throw PinduoduoV2ClientError.invalidRequest("Media ID \(id) changed after synchronization")
+        func identity(digest: String, mime: String) -> (id: String, fingerprint: String) {
+            let timestamp = timestampMs.map { "|\($0)" } ?? ""
+            return (
+                Self.stableID(prefix: kind.rawValue, material: "\(messageID)\(timestamp)|\(digest)"),
+                "\(messageID)|\(kind.rawValue)\(timestamp)|\(digest)|\(mime)"
+            )
+        }
+        func referenceIfSynchronized(_ media: (id: String, fingerprint: String)) throws -> Bool {
+            guard let old = synchronized[media.id] else { return false }
+            guard old == media.fingerprint else {
+                throw PinduoduoV2ClientError.invalidRequest("Media ID \(media.id) changed after synchronization")
             }
-            if !references.contains(id) { references.append(id) }
+            if !references.contains(media.id) { references.append(media.id) }
+            return true
+        }
+
+        let originalMIME = declaredMIME.lowercased()
+        if let declaredSHA256, try referenceIfSynchronized(identity(digest: declaredSHA256, mime: originalMIME)) {
             return
         }
-        let mime = declaredMIME.lowercased() == "image/jpg" ? "image/jpeg" : declaredMIME.lowercased()
-        guard ["image/jpeg", "image/png", "image/webp"].contains(mime) else {
-            throw PinduoduoV2ClientError.invalidRequest("Unsupported media MIME \(declaredMIME)")
+        let mime = originalMIME == "image/jpg" ? "image/jpeg" : originalMIME
+        guard ["image/jpeg", "image/png", "image/webp"].contains(mime),
+              let original = try? Data(contentsOf: sourceURL, options: [.mappedIfSafe]) else {
+            if !upload { return }
+            throw PinduoduoV2ClientError.invalidRequest("Missing or unsupported \(kind.rawValue) for message \(messageID)")
         }
-        let data = try Data(contentsOf: sourceURL, options: [.mappedIfSafe])
-        guard data.count <= 20 * 1_024 * 1_024 else {
-            throw PinduoduoV2ClientError.invalidRequest("Media \(id) exceeds 20 MiB")
+        let originalDigest = Self.sha256(original)
+        guard declaredSHA256 == nil || originalDigest == declaredSHA256?.lowercased() else {
+            if !upload { return }
+            throw PinduoduoV2ClientError.invalidRequest("Captured \(kind.rawValue) changed for message \(messageID)")
         }
+        if declaredSHA256 == nil, try referenceIfSynchronized(identity(digest: originalDigest, mime: mime)) { return }
+
+        guard let prepared = PDDImageNormalizer.prepareUpload(data: original, mimeType: mime, byteLimit: kind.uploadByteLimit) else {
+            if !upload { return }
+            throw PinduoduoV2ClientError.invalidRequest(
+                "Cannot prepare \(kind.rawValue) under \(kind.uploadByteLimit) bytes for message \(messageID)")
+        }
+        let data = prepared.data
+        try Self.validateMagic(data, mime: prepared.mimeType)
         let digest = Self.sha256(data)
-        guard digest == declaredSHA256.lowercased() else {
-            throw PinduoduoV2ClientError.invalidRequest("Media \(id) bytes changed before freezing")
-        }
-        try Self.validateMagic(data, mime: mime)
-        let ext = mime == "image/png" ? "png" : mime == "image/webp" ? "webp" : "jpg"
+        let (id, fingerprint) = identity(digest: digest, mime: prepared.mimeType)
+        if try referenceIfSynchronized((id, fingerprint)) || !upload { return }
+        let ext = prepared.extensionName
         let filename = "\(String(format: "%03d", files.count + 1))-\(id).\(ext)"
         let destination = mediaDirectory.appendingPathComponent(filename)
         if FileManager.default.fileExists(atPath: destination.path) {
@@ -637,7 +653,7 @@ struct PinduoduoV2RequestBuilder: Sendable {
             try data.write(to: destination, options: .atomic)
         }
         manifest.append(.init(id: id, messageId: messageID, kind: kind, label: label, timestampMs: timestampMs))
-        files.append(.init(mediaID: id, path: destination.path, filename: filename, mimeType: mime,
+        files.append(.init(mediaID: id, path: destination.path, filename: filename, mimeType: prepared.mimeType,
                            byteCount: data.count, sha256: digest))
         idsByMessage[messageID, default: []].append(id)
         fingerprints[id] = fingerprint

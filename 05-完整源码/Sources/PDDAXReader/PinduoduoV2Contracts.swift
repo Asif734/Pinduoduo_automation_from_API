@@ -58,6 +58,13 @@ struct PinduoduoV2Message: Codable, Equatable, Sendable {
 enum PinduoduoV2MediaKind: String, Codable, Sendable {
     case image
     case frame
+
+    var uploadByteLimit: Int {
+        switch self {
+        case .image: 250_000
+        case .frame: 100_000
+        }
+    }
 }
 
 struct PinduoduoV2Media: Codable, Equatable, Sendable {

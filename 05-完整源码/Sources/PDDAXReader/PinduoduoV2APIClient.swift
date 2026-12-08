@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 protocol PinduoduoV2Transporting: Sendable {
@@ -377,10 +378,14 @@ private enum PinduoduoV2MultipartBody {
     }
 
     static func make(record: PinduoduoV2GenerationOutboxRecord) throws -> Result {
+        let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: record.requestJSON)
+        let mediaByID = Dictionary(grouping: request.media, by: \.id)
         let boundary = "PDDV2-" + UUID().uuidString
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("pdd-v2-upload-\(UUID().uuidString).multipart")
         FileManager.default.createFile(atPath: url.path, contents: nil)
+        var complete = false
+        defer { if !complete { try? FileManager.default.removeItem(at: url) } }
         let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
         func write(_ string: String) throws { try handle.write(contentsOf: Data(string.utf8)) }
@@ -393,11 +398,26 @@ private enum PinduoduoV2MultipartBody {
             try write("--\(boundary)\r\n")
             try write("Content-Disposition: form-data; name=\"images\"; filename=\"\(file.filename)\"\r\n")
             try write("Content-Type: \(file.mimeType)\r\n\r\n")
+            guard let entries = mediaByID[file.mediaID], entries.count == 1, let media = entries.first else {
+                throw PinduoduoV2ClientError.invalidRequest("Frozen upload has an invalid media binding")
+            }
+            let limit = media.kind.uploadByteLimit
             let source = try FileHandle(forReadingFrom: URL(fileURLWithPath: file.path))
             defer { try? source.close() }
-            while let chunk = try source.read(upToCount: 1_048_576), !chunk.isEmpty {
-                try handle.write(contentsOf: chunk)
+            var data = Data()
+            while data.count < limit,
+                  let chunk = try source.read(upToCount: limit - data.count), !chunk.isEmpty {
+                data.append(chunk)
             }
+            guard data.count < limit else {
+                throw PinduoduoV2ClientError.invalidRequest(
+                    "Frozen \(media.kind.rawValue) must be under \(limit) bytes for message \(media.messageId); review required")
+            }
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard file.byteCount == data.count, file.sha256 == digest else {
+                throw PinduoduoV2ClientError.invalidRequest("Frozen media changed for \(file.mediaID)")
+            }
+            try handle.write(contentsOf: data)
             try write("\r\n")
         }
         try write("--\(boundary)--\r\n")
@@ -408,6 +428,7 @@ private enum PinduoduoV2MultipartBody {
             try? FileManager.default.removeItem(at: url)
             throw PinduoduoV2ClientError.invalidRequest("Multipart body exceeds the 55 MiB admission limit")
         }
+        complete = true
         return Result(url: url, boundary: boundary, byteCount: byteCount)
     }
 }

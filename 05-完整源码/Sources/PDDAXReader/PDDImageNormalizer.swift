@@ -10,6 +10,46 @@ struct NormalizedPDDImage: Sendable {
 }
 
 enum PDDImageNormalizer {
+    static func prepareUpload(data: Data, mimeType: String, byteLimit: Int) -> NormalizedPDDImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else { return nil }
+
+        if data.count < byteLimit {
+            let ext = mimeType == "image/png" ? "png" : mimeType == "image/webp" ? "webp" : "jpg"
+            return .init(data: data, extensionName: ext, mimeType: mimeType, width: width, height: height)
+        }
+
+        var side = min(1600, max(width, height))
+        let minimumSide = min(432, side)
+        while true {
+            let options = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: side
+            ] as CFDictionary
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+            for quality in [0.86, 0.68, 0.48] {
+                let output = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil)
+                else { return nil }
+                CGImageDestinationAddImage(destination, image, [
+                    kCGImageDestinationLossyCompressionQuality: quality,
+                    kCGImageDestinationBackgroundColor: CGColor(gray: 1, alpha: 1)
+                ] as CFDictionary)
+                if CGImageDestinationFinalize(destination), output.length > 0, output.length < byteLimit {
+                    return .init(data: output as Data, extensionName: "jpg", mimeType: "image/jpeg",
+                                 width: image.width, height: image.height)
+                }
+            }
+            if side == minimumSide { return nil }
+            side = max(minimumSide, side * 3 / 4)
+        }
+    }
+
     static func normalize(data: Data, maximumBytes: Int) -> NormalizedPDDImage? {
         guard !data.isEmpty, data.count <= maximumBytes,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
