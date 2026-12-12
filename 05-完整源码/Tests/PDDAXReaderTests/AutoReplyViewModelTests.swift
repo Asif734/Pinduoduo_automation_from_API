@@ -3,6 +3,25 @@ import XCTest
 
 @MainActor
 final class AutoReplyViewModelTests: XCTestCase {
+    func testVideoCaptureButtonRunsLauncherAndReportsItsResult() async throws {
+        let launcher = FileManager.default.temporaryDirectory
+            .appendingPathComponent("video launcher \(UUID().uuidString).sh")
+        defer { try? FileManager.default.removeItem(at: launcher) }
+        let runtime = FakeAutoReplyRuntime()
+        let model = AutoReplyViewModel(runtime: runtime)
+
+        try "exit 0\n".write(to: launcher, atomically: true, encoding: .utf8)
+        await model.launchVideoCapture(using: launcher)
+        XCTAssertTrue(model.videoCaptureLaunchMessage?.contains("Merchant is opening with video capture enabled") == true)
+
+        try "echo 'Quit Pinduoduo Merchant first.' >&2\nexit 1\n"
+            .write(to: launcher, atomically: true, encoding: .utf8)
+        await model.launchVideoCapture(using: launcher)
+        XCTAssertTrue(model.videoCaptureLaunchMessage?.contains("Quit Pinduoduo Merchant first.") == true)
+        XCTAssertFalse(model.isLaunchingVideoCapture)
+        XCTAssertEqual(runtime.startCount, 0)
+    }
+
     func testServerSelectionPersistsAndCannotChangeWhileStarting() async {
         let defaults = UserDefaults.standard
         let key = PinduoduoV2Server.preferenceKey

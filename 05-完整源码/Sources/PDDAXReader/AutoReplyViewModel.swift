@@ -99,6 +99,8 @@ final class AutoReplyViewModel: ObservableObject {
     @Published private(set) var logActionMessage: String?
     @Published private(set) var isManagingLogs = false
     @Published private(set) var isResettingData = false
+    @Published private(set) var videoCaptureLaunchMessage: String?
+    @Published private(set) var isLaunchingVideoCapture = false
 
     var canStart: Bool {
         !isResettingData && !(runtime is UnavailableAutoReplyRuntime) && compatibilityReport?.overallStatus != .fail
@@ -436,6 +438,51 @@ final class AutoReplyViewModel: ObservableObject {
         let directory = identity.dataRoot
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         NSWorkspace.shared.open(directory)
+    }
+
+    func launchVideoCapture(
+        using launcher: URL? = Bundle.main.url(forResource: "launch_pdd_video_capture", withExtension: "sh")
+    ) async {
+        guard !isLaunchingVideoCapture else { return }
+        guard let launcher else {
+            videoCaptureLaunchMessage = BilingualText.lines(
+                "找不到视频捕获启动脚本。请重新安装自动化应用。",
+                "Video capture launcher is missing. Reinstall the automation app."
+            )
+            return
+        }
+        isLaunchingVideoCapture = true
+        videoCaptureLaunchMessage = nil
+        defer { isLaunchingVideoCapture = false }
+
+        do {
+            let result = try await Task.detached(priority: .utility) {
+                let process = Process()
+                let output = Pipe()
+                process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                process.arguments = [launcher.path]
+                process.standardOutput = output
+                process.standardError = output
+                try process.run()
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                return (status: process.terminationStatus, detail: String(decoding: data, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines))
+            }.value
+            if result.status == 0 {
+                videoCaptureLaunchMessage = BilingualText.lines(
+                    "拼多多商家版正在启动，已请求启用视频捕获。",
+                    "Merchant is opening with video capture enabled."
+                )
+            } else {
+                let detail = result.detail.isEmpty ? "Exit status \(result.status)" : result.detail
+                videoCaptureLaunchMessage = BilingualText.lines("无法启动视频捕获。", "Could not start video capture.")
+                    + "\n" + detail
+            }
+        } catch {
+            videoCaptureLaunchMessage = BilingualText.lines("无法运行视频捕获脚本。", "Could not run the video capture launcher.")
+                + "\n" + error.localizedDescription
+        }
     }
 
     func openRequiredPermissionSettings() {

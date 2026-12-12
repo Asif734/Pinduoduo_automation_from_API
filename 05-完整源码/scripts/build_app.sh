@@ -35,6 +35,7 @@ sign_and_verify() {
 
 copy_auto_reply_resources() {
     local destination_app="$1"
+    /usr/bin/install -m 755 "$SCRIPT_DIR/launch_pdd_video_capture.sh" "$destination_app/Contents/Resources/launch_pdd_video_capture.sh"
     ditto "$PROJECT_ROOT/Resources/FolderKnowledge" "$destination_app/Contents/Resources/FolderKnowledge"
     for optional_resource in WebOCR SenseVoice; do
         if [[ -d "$PROJECT_ROOT/Resources/$optional_resource" ]]; then

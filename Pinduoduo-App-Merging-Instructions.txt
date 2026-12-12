@@ -1,0 +1,23 @@
+Update only Pinduoduo app follow-up merging support for Singapore and Hong Kong.
+
+Keep existing URLs, API keys, request bodies, normal reply handling and other platforms unchanged.
+
+1. Add this header on question POSTs:
+   X-Pinduoduo-Followup-Group: <stable-conversation-or-order-group>
+   Keep the same group for related customer follow-ups. Do not generate a new group per message. Use a different group for an unrelated order/topic. Group: 1-128 letters, digits, underscore, period, colon or hyphen.
+
+2. Submit new customer messages immediately, even while an earlier job is processing. The server merges compatible queued jobs. Do not wait or batch messages in the app.
+
+3. Track every jobId and poll its exact returned pollUrl. Resolve root-relative URLs against the server origin (scheme, hostname and port). Preserve the Hong Kong prefix without adding it twice.
+
+4. Handle this terminal response (relevant fields only; IDs are examples):
+   {"jobId":"job-C","status":"merged","mergedIntoJobId":"job-B","sendToCustomer":false}
+   Stop polling C. Mark it merged into B. Send nothing for C and do not retry/resubmit C. Continue tracking B normally. Do not show merged as an API error.
+
+5. Primary job B returns the existing completed response with its normal reply object. Use existing action/reply handling, once per jobId. Do not require sendToCustomer:true; normal completed responses can omit it. Never send when sendToCustomer:false.
+
+6. Keep existing queued, processing, failed, expired and recovery handling unchanged. Preserve extra metadata.
+
+Example: A starts. B and C arrive while A runs. A completes with its own reply. B completes with one combined B+C reply. C becomes merged into B and sends nothing. Do not assume jobs always merge: incompatible requests still complete separately.
+
+Enable this header only after the app supports the merged terminal response. Test with synthetic customers without sending real customer messages.

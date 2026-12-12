@@ -197,6 +197,24 @@ struct AutoReplyView: View {
                             ))
                         }
                     }
+                    HStack(spacing: 10) {
+                        Button { Task { await model.launchVideoCapture() } } label: {
+                            if model.isLaunchingVideoCapture {
+                                toolbarLabel("正在启动视频捕获…", "Starting video capture…")
+                            } else {
+                                toolbarLabel("启动视频捕获", "Start Video Capture")
+                            }
+                        }
+                        .disabled(model.isLaunchingVideoCapture || model.isResettingData)
+                        .accessibilityIdentifier("start-video-capture")
+                        .help(BilingualText.lines(
+                            "先退出拼多多商家版，然后点击此按钮重新打开并启用视频捕获。",
+                            "Quit Pinduoduo Merchant first, then click to reopen it with video capture enabled."
+                        ))
+                        if let message = model.videoCaptureLaunchMessage {
+                            Text(message).font(.caption)
+                        }
+                    }
                     if let message = model.logActionMessage {
                         Text(message)
                     }
