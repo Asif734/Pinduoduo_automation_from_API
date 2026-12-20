@@ -3,6 +3,43 @@ import XCTest
 
 @MainActor
 final class PDDDiscoveryRecoveryTests: XCTestCase {
+    func testUnassignedNativePayloadSurvivesRestartUntilVerifiedCapture() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = Date(timeIntervalSince1970: 1_796_175_000)
+        let message = investigationMessage("1796177395748")
+        let inbox = PDDVerifiedCaptureInbox(root: root)
+        try inbox.observeUnassigned(messageID: message.id, message: nil, at: first)
+        try inbox.observeUnassigned(messageID: message.id, message: message, at: first.addingTimeInterval(2))
+        let restored = PDDVerifiedCaptureInbox(root: root)
+        let evidence = try XCTUnwrap(restored.unassignedEvidence(messageID: message.id))
+        XCTAssertEqual(evidence.firstObservedAt, first)
+        XCTAssertEqual(evidence.message, message)
+        XCTAssertTrue(try restored.entries().isEmpty)
+        try restored.observeUnassigned(messageID: "synthetic", message: nil, at: first)
+        XCTAssertNil(try restored.unassignedEvidence(messageID: "synthetic"))
+        try restored.finishUnassigned(messageIDs: [message.id])
+        XCTAssertNil(try restored.unassignedEvidence(messageID: message.id))
+    }
+
+    func testFreshVerifiedObservationIsNotReplayedFromSavedInbox() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = InvestigationPDD()
+        backend.currentA = true
+        backend.aHydrated = true
+        backend.unreadA = false
+        backend.unreadB = false
+        let (driver, uid, _) = try setup(root, backend: backend, clock: InvestigationClock())
+        let live = try await driver.discover()
+        XCTAssertEqual(live.first?.uid, uid)
+        XCTAssertEqual(live.first?.freshVerifiedMessageIDs, ["middlePanel_list_oldA", "middlePanel_list_newA"])
+        backend.failReads = true
+        let saved = try await driver.discover()
+        XCTAssertEqual(saved.first?.uid, uid)
+        XCTAssertEqual(saved.first?.verifiedMessageIDs, ["middlePanel_list_oldA", "middlePanel_list_newA"])
+        XCTAssertTrue(saved.first?.freshVerifiedMessageIDs.isEmpty == true)
+    }
     func testLateHistoryStaysContextWhileFollowupReachesHostedRequestWithoutOpeningMedia() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

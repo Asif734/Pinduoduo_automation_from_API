@@ -35,6 +35,7 @@ struct PinduoduoV2GenerationOutboxRecord: Codable, Equatable, Sendable {
     var pollURL: String?
     var result: PinduoduoV2GenerationReceipt?
     var lastErrorCode: String?
+    var lastErrorMessage: String? = nil
     var server: PinduoduoV2Server? = nil
 
     var boundServer: PinduoduoV2Server? {
@@ -484,11 +485,19 @@ struct PinduoduoV2RequestBuilder: Sendable {
         let mediaDirectory = try outbox.mediaDirectory(localJobID)
         var manifest: [PinduoduoV2Media] = []
         var files: [PinduoduoV2FrozenFile] = []
-        var referencedMediaIDs: [String] = []
+        // A repeated target must use the original accepted visual IDs, even
+        // if locally recaptured bytes are now different or unavailable.
+        let synchronizedVisuals = Set(selected.filter {
+            ($0.kind == .image || $0.kind == .video) && synchronized.messages[$0.id] != nil
+        }.map(\.id))
+        let retainedMediaByMessage = Self.retainedMedia(
+            synchronized.media, for: synchronizedVisuals)
+        var referencedMediaIDs = selected.flatMap { retainedMediaByMessage[$0.id] ?? [] }
         var mediaIDsByMessage: [String: [String]] = [:]
         var mediaFingerprints: [String: String] = [:]
 
         for image in capture.imageAttachments {
+            guard retainedMediaByMessage[image.messageID] == nil else { continue }
             let upload = selectedIDs.contains(image.messageID)
             guard upload || (synchronized.messages[image.messageID] != nil
                 && historyByID[image.messageID]?.sender == .customer) else { continue }
@@ -502,6 +511,7 @@ struct PinduoduoV2RequestBuilder: Sendable {
             )
         }
         for video in capture.videoAttachments where selectedIDs.contains(video.messageID) {
+            guard retainedMediaByMessage[video.messageID] == nil else { continue }
             for frame in video.frames.sorted(by: { $0.timestampSeconds < $1.timestampSeconds }) {
                 let timestamp = Int((frame.timestampSeconds * 1_000).rounded())
                 try appendMedia(
@@ -580,6 +590,40 @@ struct PinduoduoV2RequestBuilder: Sendable {
                 detail: "job=\(localJobID); video_count=\(transcriptsByVideo.values.filter { !$0.isEmpty }.count); transcript_messages=\(speechRows.count); text_characters=\(speechRows.reduce(0) { $0 + $1.content.count })")
         }
         return record
+    }
+
+    /// The accepted ledger stores the original media fingerprint as well as
+    /// the stable ID. Read its trailing fields so an owner ID containing a
+    /// separator is still compared exactly, and verify the derived ID.
+    private static func retainedMedia(_ media: [String: String], for messageIDs: Set<String>) -> [String: [String]] {
+        guard !messageIDs.isEmpty else { return [:] }
+        var references: [String: [String]] = [:]
+        for (id, fingerprint) in media {
+            var components = fingerprint.components(separatedBy: "|")
+            guard components.count >= 4 else { continue }
+            let mime = components.removeLast()
+            let digest = components.removeLast()
+            guard ["image/jpeg", "image/png", "image/webp", "image/jpg"].contains(mime),
+                  digest.utf8.count == 64 else { continue }
+            let timestamp: String
+            let kind: PinduoduoV2MediaKind
+            if id.hasPrefix("image-") {
+                timestamp = ""
+                kind = .image
+            } else if id.hasPrefix("frame-"), components.count >= 3,
+                      let value = components.popLast(), Int(value) != nil {
+                timestamp = "|\(value)"
+                kind = .frame
+            } else {
+                continue
+            }
+            guard components.popLast() == kind.rawValue else { continue }
+            let owner = components.joined(separator: "|")
+            guard messageIDs.contains(owner),
+                  stableID(prefix: kind.rawValue, material: "\(owner)\(timestamp)|\(digest)") == id else { continue }
+            references[owner, default: []].append(id)
+        }
+        return references.mapValues { $0.sorted() }
     }
 
     private func appendMedia(

@@ -63,9 +63,7 @@ enum AutoReplyProgressPresentation {
             .min(by: { priority($0.state) == priority($1.state)
                 ? $0.sequence < $1.sequence
                 : priority($0.state) < priority($1.state) }) {
-            let stage = BilingualText.split(active.customerMissingSince != nil && active.state == .ready
-                ? BilingualText.lines("客户暂不在会话列表，连续10分钟后省略", "Customer absent; reply expires after 10 continuous minutes")
-                : stageName(active.state))
+            let stage = BilingualText.split(jobStageName(active, jobs: jobs))
             if active.state == .generating {
                 return BilingualText.lines(
                     "\(active.uid) · \(stage.chinese) · API \(liveGenerationCount)",
@@ -154,8 +152,14 @@ enum AutoReplyProgressPresentation {
         if job.omittedAt != nil {
             return BilingualText.lines("已省略 · 客户不可见超过10分钟", "Omitted · customer absent for 10 minutes")
         }
+        if job.absenceParkedAt != nil {
+            return BilingualText.lines("客户离线 · 已保留任务等待核对", "Customer absent · retained pending verified return")
+        }
+        if job.deliveryParkedAt != nil {
+            return BilingualText.lines("回复暂停 · 等待新的会话依据", "Reply parked · awaiting new verified evidence")
+        }
         if job.state == .ready, job.customerMissingSince != nil {
-            return BilingualText.lines("客户暂不在会话列表，连续10分钟后省略", "Customer absent; reply expires after 10 continuous minutes")
+            return BilingualText.lines("客户暂不在会话列表，连续10分钟后暂停", "Customer absent; reply parks after 10 continuous minutes")
         }
         if job.state == .quarantined {
             return BilingualText.lines("revision \(job.customerRevision) 已停放（第 \(job.stageAttempt) 次失败，不阻塞其他用户）", "Revision \(job.customerRevision) parked (failure \(job.stageAttempt); other users are not blocked)")

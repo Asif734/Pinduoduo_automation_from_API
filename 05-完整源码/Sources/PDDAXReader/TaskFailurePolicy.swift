@@ -6,9 +6,14 @@ enum TaskFailureDecision: Equatable, Sendable {
 }
 
 enum TaskFailurePolicy {
-    static let firstRetryDelay: TimeInterval = 1
+    static let firstRetryDelay: TimeInterval = 5
+    static let retryDelays: [TimeInterval] = [5, 15, 30, 60, 120]
+
+    static func retryDelay(forFailureCount failures: Int) -> TimeInterval {
+        retryDelays[min(max(0, failures - 1), retryDelays.count - 1)]
+    }
 
     static func uiDecision(previousFailures: Int) -> TaskFailureDecision {
-        previousFailures <= 0 ? .requeueAtTail : .parkRevision
+        previousFailures < retryDelays.count - 1 ? .requeueAtTail : .parkRevision
     }
 }

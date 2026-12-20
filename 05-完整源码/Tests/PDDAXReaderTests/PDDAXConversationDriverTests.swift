@@ -113,7 +113,8 @@ final class PDDAXConversationDriverTests: XCTestCase {
         driver.restoreConversationCaptureState(baselinedUIDs: [uid], knownServiceMessageIDsByUID: [:])
         let discovered = try await driver.discover()
         XCTAssertEqual(discovered, [.init(uid: uid, hasUnreadEvidence: false, hasUncapturedCustomerMessages: true,
-                                          verifiedMessageIDs: ["middlePanel_list_new"])])
+                                          verifiedMessageIDs: ["middlePanel_list_new"],
+                                          freshVerifiedMessageIDs: ["middlePanel_list_new"])])
         XCTAssertTrue(backend.pressedIDs.isEmpty)
     }
 
@@ -533,6 +534,7 @@ final class PDDAXConversationDriverTests: XCTestCase {
             .init(rootSnapshot: AXNodeSnapshot(role: "AXWindow"), nodes: rows),
             .init(rootSnapshot: AXNodeSnapshot(role: "AXWindow", children: [customer("wrong")]), nodes: rows + usableChatTree().nodes),
             .init(rootSnapshot: AXNodeSnapshot(role: "AXWindow", children: [customer("actual")]), nodes: rows + usableChatTree().nodes)])
+        backend.advanceOnPress = true
         let driver = makeDriver(backend: backend, allowedUIDs: nil)
         driver.restoreConversationLocators([uid: locator])
         driver.restoreProvisionalReceipts([uid: [.init(provisionalMessageID: "ocr-provisional-temp",
@@ -567,6 +569,7 @@ final class PDDAXConversationDriverTests: XCTestCase {
             firstWrong,
             secondCorrect
         ])
+        backend.advanceOnPress = true
         let driver = makeDriver(backend: backend, allowedUIDs: nil)
         driver.restoreConversationLocators([uid: locator])
 
@@ -595,6 +598,25 @@ final class PDDAXConversationDriverTests: XCTestCase {
         let opened = try await driver.openAndResolve(uid: uid, expectedCustomerMessageIDs: ["middlePanel_list_target"])
 
         XCTAssertEqual(PDDChatParser.parse(root: opened.rootSnapshot).messages.map(\.id), ["middlePanel_list_target"])
+        XCTAssertEqual(backend.pressedIDs, [.init(rawValue: 2)])
+    }
+
+    func testOpeningContinuesPollingReadablePartialPaneUntilRecipientIsProven() async throws {
+        let locator = PDDConversationLocator(nickname: "c***")
+        let uid = PDDConversationKey.make(locator: locator)
+        let rows = [semantic(1, role: "AXGroup", classes: ["chat-list-box"]),
+            semantic(2, parent: 1, role: "AXGroup", actions: ["AXPress"]),
+            semantic(3, parent: 2, role: "AXStaticText", value: "c***")]
+        let before = PDDAXSemanticTree(rootSnapshot: .init(role: "AXWindow"), nodes: rows)
+        let partial = PDDAXSemanticTree(rootSnapshot: .init(role: "AXWindow", children: [customer("partial")]),
+                                     nodes: rows + usableChatTree().nodes)
+        let ready = PDDAXSemanticTree(rootSnapshot: .init(role: "AXWindow", children: [customer("target")]),
+                                   nodes: rows + usableChatTree().nodes)
+        let backend = FakePDDAXBackend(trees: [before, partial, partial, ready])
+        let driver = makeDriver(backend: backend, allowedUIDs: nil)
+        driver.restoreConversationLocators([uid: locator])
+        let opened = try await driver.openAndResolve(uid: uid, expectedCustomerMessageIDs: ["middlePanel_list_target"])
+        XCTAssertEqual(PDDChatParser.customerMessageIDs(in: opened.rootSnapshot), ["middlePanel_list_target"])
         XCTAssertEqual(backend.pressedIDs, [.init(rawValue: 2)])
     }
 
@@ -633,6 +655,7 @@ final class PDDAXConversationDriverTests: XCTestCase {
             .init(rootSnapshot: .init(role: "AXWindow"), nodes: rows(2, 4)),
             .init(rootSnapshot: .init(role: "AXWindow", children: [customer("wrong")]), nodes: rows(20, 40) + usableChatTree().nodes),
             .init(rootSnapshot: .init(role: "AXWindow", children: [customer("target")]), nodes: rows(200, 400) + usableChatTree().nodes)])
+        backend.advanceOnPress = true
         let driver = makeDriver(backend: backend, allowedUIDs: nil)
         driver.restoreConversationLocators([uid: locator])
 
@@ -663,6 +686,7 @@ final class PDDAXConversationDriverTests: XCTestCase {
             .init(rootSnapshot: .init(role: "AXWindow", children: [customer("other-wrong")]), nodes: rows + usableChatTree().nodes),
             .init(rootSnapshot: AXNodeSnapshot(role: "AXWindow", children: [customer("target")]), nodes: rows + usableChatTree().nodes)
         ])
+        backend.advanceOnPress = true
         let driver = makeDriver(backend: backend, allowedUIDs: nil)
         driver.restoreConversationLocators([uid: locator])
 
@@ -1843,6 +1867,7 @@ private final class FakePDDOCRSupplement: PDDOCRSupplementing {
 @MainActor
 private final class FakePDDAXBackend: PDDAXBackend {
     var failedPressIDs: Set<AXElementToken> = []
+    var advanceOnPress = false
     var trees: [PDDAXSemanticTree]
     private(set) var pressedIDs: [AXElementToken] = []
     private(set) var readCount = 0
@@ -1852,12 +1877,13 @@ private final class FakePDDAXBackend: PDDAXBackend {
     func readSemanticTree() throws -> PDDAXSemanticTree {
         readCount += 1
         guard !trees.isEmpty else { throw CocoaError(.fileReadUnknown) }
-        return trees.count > 1 ? trees.removeFirst() : trees[0]
+        return !advanceOnPress && trees.count > 1 ? trees.removeFirst() : trees[0]
     }
 
     func performPress(_ id: AXElementToken) throws {
         pressedIDs.append(id)
         if failedPressIDs.contains(id) { throw CocoaError(.fileReadUnknown) }
+        if advanceOnPress && trees.count > 1 { trees.removeFirst() }
     }
     func setValue(_ text: String, on id: AXElementToken) throws {}
     func value(of id: AXElementToken) throws -> String { "" }

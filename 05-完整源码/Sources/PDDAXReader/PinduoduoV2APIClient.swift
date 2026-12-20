@@ -312,7 +312,11 @@ struct PinduoduoV2APIClient: Sendable {
     private func perform(_ request: URLRequest, uploadFile: URL? = nil) async throws -> (Data, HTTPURLResponse) {
         do { return try await transport.execute(request, uploadFile: uploadFile) }
         catch let error as PinduoduoV2ClientError { throw error }
-        catch { throw PinduoduoV2ClientError.transport(error.localizedDescription) }
+        catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            throw PinduoduoV2ClientError.transport(error.localizedDescription)
+        }
     }
 
     private func validateHTTP(_ response: HTTPURLResponse, data: Data, expected: Set<Int>) throws {
@@ -322,8 +326,15 @@ struct PinduoduoV2APIClient: Sendable {
             let code = (object?["code"] ?? nested?["code"]) as? String
             let message = (object?["message"] ?? nested?["message"]) as? String
             let retryAfter = Self.retryDelay(response.value(forHTTPHeaderField: "Retry-After"))
+            let identifier = ["X-Request-ID", "X-Correlation-ID", "traceparent"]
+                .compactMap { response.value(forHTTPHeaderField: $0) }
+                .first { value in
+                    !value.isEmpty && value.utf8.count <= 128 &&
+                        value.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0)
+                            || (97...122).contains($0) || [45, 46, 95].contains($0) }
+                }
             throw PinduoduoV2ClientError.http(
-                status: response.statusCode, code: code, message: message, retryAfter: retryAfter
+                status: response.statusCode, code: code, message: message, retryAfter: retryAfter, requestID: identifier
             )
         }
     }
@@ -358,7 +369,7 @@ struct PinduoduoV2APIClient: Sendable {
 
     private static func retryDelay(_ value: String?, now: Date = Date()) -> TimeInterval? {
         guard let value else { return nil }
-        if let seconds = TimeInterval(value.trimmingCharacters(in: .whitespaces)), seconds >= 0 {
+        if let seconds = TimeInterval(value.trimmingCharacters(in: .whitespaces)), seconds.isFinite, seconds >= 0 {
             return seconds
         }
         let formatter = DateFormatter()

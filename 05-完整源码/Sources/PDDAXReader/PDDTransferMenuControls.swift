@@ -255,12 +255,40 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
     func submit(uid: String, lease: UIOperationLease,
                 recipientAnchor: (PDDAXSemanticTree) throws -> CGRect,
                 beforeSubmitting: (PDDAXSemanticTree) throws -> Void) async throws {
-        var selectedReason: (frame: CGRect, anchor: CGRect)?
-        for attempt in 1...4 {
+        var mayHaveSubmitted = false
+        var closedAfterSubmission = false
+        func freshMenu(attempt: Int) async throws -> (PDDAXSemanticTree, CGRect)? {
             try lease.validate()
             let tree = try backend.readSemanticTree()
-            guard PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else { return }
-            let anchor = try recipientAnchor(tree)
+            do {
+                guard PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else {
+                    if mayHaveSubmitted {
+                        closedAfterSubmission = true
+                        return nil
+                    }
+                    throw PDDTransferPrecommitError(detail: "确认转移前菜单已关闭")
+                }
+                return (tree, try recipientAnchor(tree))
+            } catch let error as PDDTransferPrecommitError {
+                // Chromium can temporarily omit dialog controls during layout.
+                // Abandon this read (and any prior OCR) and revalidate the retained
+                // dialog and recipient on the next iteration before any action.
+                guard attempt < 4 else { throw error }
+                AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-refresh",
+                    detail: "attempt=\(attempt)/4 \(error.localizedDescription)")
+                try await sleep(0.12)
+                return nil
+            }
+        }
+
+        func recordSubmission(_ tree: PDDAXSemanticTree) throws {
+            try beforeSubmitting(tree)
+            mayHaveSubmitted = true
+        }
+
+        var selectedReason: (frame: CGRect, anchor: CGRect)?
+        for attempt in 1...4 {
+            guard let (tree, anchor) = try await freshMenu(attempt: attempt) else { continue }
             if let row = PDDTransferMenuControls.combinedReasonRow(in: tree.nodes, anchor: anchor) {
                 selectedReason = (row.frame, anchor)
                 log(uid: uid, step: "transfer-no-reason-row-ready", route: "AX-combined", rect: row.frame)
@@ -268,23 +296,20 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             }
             if let control = PDDTransferMenuControls.axControl(in: tree.nodes,
                 label: PDDTransferMenuControls.reason, anchor: anchor) {
-                try beforeSubmitting(tree)
+                try recordSubmission(tree)
                 try press(control, uid: uid, step: "transfer-no-reason-selected", lease: lease)
                 selectedReason = (control.frame, anchor)
                 break
             }
             let lines = try await reader.controls(anchor: anchor)
-            try lease.validate()
-            let current = try backend.readSemanticTree()
-            guard PDDAXControlSelection.isTransferDialogVisible(in: current.nodes) else { return }
-            let currentAnchor = try recipientAnchor(current)
+            guard let (current, currentAnchor) = try await freshMenu(attempt: attempt) else { continue }
             guard currentAnchor == anchor else {
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-stale-ocr",
                     detail: "capture_anchor=\(anchor); current_anchor=\(currentAnchor)")
                 continue
             }
             if let rect = PDDTransferMenuControls.reasonControl(in: lines, anchor: anchor) {
-                try beforeSubmitting(current)
+                try recordSubmission(current)
                 try click(rect, uid: uid, step: "transfer-no-reason-selected", lease: lease)
                 selectedReason = (rect, anchor)
                 break
@@ -296,14 +321,14 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
         guard let selectedReason else { throw PDDAXSelectionError.missing("无原因直接转移菜单项") }
         for attempt in 1...4 {
             try await sleep(0.12)
-            try lease.validate()
-            let tree = try backend.readSemanticTree()
-            // Some versions submit directly when the no-reason item is clicked.
-            guard PDDAXControlSelection.isTransferDialogVisible(in: tree.nodes) else { return }
-            let anchor = try recipientAnchor(tree)
+            guard let (tree, anchor) = try await freshMenu(attempt: attempt) else {
+                // Some versions submit directly when the no-reason item is clicked.
+                if closedAfterSubmission { return }
+                continue
+            }
             if let row = PDDTransferMenuControls.combinedReasonRow(in: tree.nodes, anchor: anchor),
                let send = PDDTransferMenuControls.combinedRowSend(in: tree.nodes, row: row) {
-                try beforeSubmitting(tree)
+                try recordSubmission(tree)
                 try press(send, uid: uid, step: "transfer-final-send-clicked", lease: lease)
                 return
             }
@@ -312,15 +337,15 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
                 ?? (selectedReason.anchor == anchor ? selectedReason.frame : nil)
             if let reasonFrame, let control = PDDTransferMenuControls.axControl(in: tree.nodes,
                 label: "发送", anchor: anchor, reasonFrame: reasonFrame) {
-                try beforeSubmitting(tree)
+                try recordSubmission(tree)
                 try press(control, uid: uid, step: "transfer-final-send-clicked", lease: lease)
                 return
             }
             let lines = try await reader.controls(anchor: anchor)
-            try lease.validate()
-            let current = try backend.readSemanticTree()
-            guard PDDAXControlSelection.isTransferDialogVisible(in: current.nodes) else { return }
-            let currentAnchor = try recipientAnchor(current)
+            guard let (current, currentAnchor) = try await freshMenu(attempt: attempt) else {
+                if closedAfterSubmission { return }
+                continue
+            }
             guard currentAnchor == anchor else {
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-stale-ocr",
                     detail: "capture_anchor=\(anchor); current_anchor=\(currentAnchor)")
@@ -337,7 +362,7 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             // locate Send inside it; it need not recognize every other reason again.
             if previousRow != nil, let row = currentRow,
                let send = PDDTransferMenuControls.combinedRowSend(in: lines, row: row.frame) {
-                try beforeSubmitting(current)
+                try recordSubmission(current)
                 try click(send, uid: uid, step: "transfer-final-send-clicked", lease: lease,
                     route: "AX-combined-row-OCR")
                 return
@@ -345,7 +370,7 @@ final class PDDTransferMenuSubmitter: PDDTransferMenuSubmitting {
             // Re-locate the reason on the latest screenshot; menu placement can change.
             if let reason = PDDTransferMenuControls.reasonControl(in: lines, anchor: anchor),
                let send = PDDTransferMenuControls.sendControl(in: lines, reason: reason) {
-                try beforeSubmitting(current)
+                try recordSubmission(current)
                 try click(send, uid: uid, step: "transfer-final-send-clicked", lease: lease)
                 return
             }

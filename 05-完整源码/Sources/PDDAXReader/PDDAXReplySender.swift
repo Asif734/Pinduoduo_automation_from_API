@@ -401,8 +401,11 @@ final class PDDAXReplySender {
         let realIDs = expectedCustomerMessageIDs.filter { !$0.hasPrefix(FrozenCustomerBatch.incomingHandoffPrefix) }
         try Task.checkCancellation()
         try PDDUIOperationContext.lease?.validate()
-        if let history = try? PerUserChatStore(rootDirectory: logRoot).loadAXFirst(uid: canonicalUID),
-           let target = history.lastIndex(where: { $0.sender == .customer && realIDs.contains($0.id) }) {
+        func verifyFromStoredHistory() throws -> AutoReplyDeliveryResult? {
+            guard let history = try? PerUserChatStore(rootDirectory: logRoot).loadAXFirst(uid: canonicalUID),
+                  let target = history.lastIndex(where: { $0.sender == .customer && realIDs.contains($0.id) }) else {
+                return nil
+            }
             // Previously verified AX observations can outlive the rendered
             // pane. Require exact target, text, and a platform message time
             // inside the commit window before relying on that history.
@@ -421,9 +424,13 @@ final class PDDAXReplySender {
                     detail: "job=\(deliveryID); exact target and reply inside commit window")
                 return .sent(serviceMessageID: posted.id)
             }
+            return nil
         }
+        if let result = try verifyFromStoredHistory() { return result }
         let tree = try backend.readSemanticTreeForObservation()
-        guard matches(uid: canonicalUID, tree: tree, expectedIDs: realIDs) else {
+        guard let proof = opener.recipientVerificationReason(uid: canonicalUID,
+            expectedCustomerMessageIDs: realIDs, in: tree),
+            ["ax-customer-id", "ax-conversation-id", "ax-customer-message-id", "ax-incoming-transfer-identity"].contains(proof) else {
             return .uncertain("等待打开对应客户会话后核对，不主动切换会话")
         }
         try observeSnapshot?(canonicalUID, tree.rootSnapshot, realIDs)
@@ -438,6 +445,9 @@ final class PDDAXReplySender {
         } else if let handoff, record?.handoff.boundaryKey == handoff {
             eligibleServiceIDs = record?.serviceReplyIDs ?? []
         } else {
+            // Observing the verified pane may have just merged a new service
+            // bubble into durable history, even if the target is offscreen.
+            if let result = try verifyFromStoredHistory() { return result }
             return .uncertain("目标消息尚未出现在核对视图；不根据旧同文回复推断送达")
         }
         let candidates = messages.filter {

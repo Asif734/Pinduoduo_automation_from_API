@@ -269,10 +269,12 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         ])
         let generator = PinduoduoV2ReplyGenerator(rootDirectory: root, client: .init(transport: transport),
             credentials: FixedV2Credential(value: "key"), sleep: { _ in })
-        do {
-            _ = try await generator.generate(jobID: localID, capture: capture); XCTFail("Failed job cannot produce a reply")
-        } catch PinduoduoV2ClientError.jobFailed(let code, _) {
-            XCTAssertEqual(code, "MESSAGE_ID_CONFLICT")
+        for _ in 0..<2 {
+            do {
+                _ = try await generator.generate(jobID: localID, capture: capture); XCTFail("Failed job cannot produce a reply")
+            } catch PinduoduoV2ClientError.jobFailed(let code, _) {
+                XCTAssertEqual(code, "MESSAGE_ID_CONFLICT")
+            }
         }
         XCTAssertEqual(try PinduoduoV2GenerationOutboxStore(rootDirectory: root).load(localID)?.phase, .failed)
         XCTAssertEqual(try ledger.snapshot().messages["q"], "previously-accepted-fingerprint")
@@ -770,6 +772,49 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         }
     }
 
+    func testRepeatedVisualTargetRetainsAcceptedMediaDespiteRecapture() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let imageURL = root.appendingPathComponent("photo.jpg")
+        let bytes = try encodedMediaFixture()
+        try bytes.write(to: imageURL)
+        let photo = PDDChatMessage(id: "photo|owner", sender: .customer, content: "[图片]",
+            displayTime: nil, kind: .image, capturedAt: Date())
+        let movie = videoMessage("movie")
+        var capture = try makeCapture(uid: "retained-media", messages: [photo, movie], targets: [photo.id, movie.id])
+        capture.imageAttachments = [.init(messageID: photo.id, sourceURL: imageURL, localURL: imageURL,
+            mimeType: "image/jpeg", byteCount: bytes.count, sha256: sha256(bytes))]
+        capture.videoAttachments = [speechVideo(movie.id, frame: imageURL)]
+        let builder = PinduoduoV2RequestBuilder(rootDirectory: root, server: .hongkong)
+        let accepted = try builder.freeze(localJobID: UUID(), capture: capture)
+        try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: capture.uid, server: .hongkong)
+            .markAccepted(messages: accepted.messageFingerprints, media: accepted.mediaFingerprints)
+
+        // Simulate a different download, then loss of the local attachments.
+        let replacement = try encodedMediaFixture(side: 16)
+        try replacement.write(to: imageURL)
+        capture.imageAttachments = [.init(messageID: photo.id, sourceURL: imageURL, localURL: imageURL,
+            mimeType: "image/jpeg", byteCount: replacement.count, sha256: sha256(replacement))]
+        let repeated = try builder.freeze(localJobID: UUID(), capture: capture)
+        capture.imageAttachments = []
+        capture.videoAttachments = []
+        try FileManager.default.removeItem(at: imageURL)
+        let missing = try builder.freeze(localJobID: UUID(), capture: capture)
+
+        for record in [repeated, missing] {
+            let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: record.requestJSON)
+            XCTAssertEqual(Set(request.referencedMediaIds ?? []), Set(accepted.files.map(\.mediaID)))
+            XCTAssertTrue(request.messages.allSatisfy { $0.mediaIds.isEmpty })
+            XCTAssertTrue(request.media.isEmpty)
+            XCTAssertTrue(record.files.isEmpty)
+            XCTAssertEqual(record.messageFingerprints, accepted.messageFingerprints)
+        }
+        let otherServer = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .singapore)
+            .freeze(localJobID: UUID(), capture: capture)
+        let otherRequest = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: otherServer.requestJSON)
+        XCTAssertNil(otherRequest.referencedMediaIds)
+    }
+
     func testBuilderRejectsTextDerivedFallbackTargetID() throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1199,6 +1244,132 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         XCTAssertEqual(posts.count, 2)
         XCTAssertEqual(posts[0].request.httpBody, posts[1].request.httpBody)
         XCTAssertEqual(posts[0].request.httpBody, preview.requestJSON)
+    }
+
+    func testTransientHTTPFailuresRetryOnlyOriginalOperation() async throws {
+        for server in PinduoduoV2Server.allCases {
+            let root = temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let localID = UUID()
+            let capture = try makeCapture(uid: "transient", messages: [
+                message("q", .customer, "How?", seconds: 0)
+            ], targets: ["q"])
+            let frozen = try PinduoduoV2RequestBuilder(rootDirectory: root, server: server)
+                .freeze(localJobID: localID, capture: capture)
+            let hostedID = "original-hosted"
+            let acceptance = json([
+                "jobId": hostedID, "status": "queued", "createdAt": "now", "updatedAt": "now",
+                "platform": "pinduoduo", "storeId": "pinduoduo-default",
+                "customerUid": capture.uid, "historyVersion": frozen.historyVersion,
+                "pollUrl": "/api/codex/pinduoduo/v2/replies/original-hosted"
+            ])
+            let failureBody = Data("private failure body".utf8)
+            let transport = RecordingV2Transport(responses: [
+                .success(.init(status: 500, body: failureBody, headers: ["X-Request-ID": "status-500"], mutateDeliveryBindingFromRequest: false)),
+                .success(response(status: 200, body: readyStatusJSON())),
+                .success(.init(status: 502, body: failureBody, headers: ["X-Request-ID": "acceptance-502"], mutateDeliveryBindingFromRequest: false)),
+                .success(response(status: 202, body: acceptance)),
+                .success(.init(status: 504, body: failureBody, headers: ["X-Request-ID": "poll-504"], mutateDeliveryBindingFromRequest: false)),
+                .success(response(status: 200, body: completedJSON(jobID: hostedID, uid: capture.uid, historyVersion: frozen.historyVersion)))
+            ])
+            let generator = PinduoduoV2ReplyGenerator(rootDirectory: root,
+                client: .init(transport: transport, server: server),
+                credentials: FixedV2Credential(value: "key"), sleep: { _ in })
+            _ = try await generator.generate(jobID: localID, capture: capture)
+
+            XCTAssertEqual(transport.requests.map { $0.request.httpMethod }, ["GET", "GET", "POST", "POST", "GET", "GET"])
+            let posts = transport.requests.filter { $0.request.httpMethod == "POST" }
+            XCTAssertEqual(posts.map { $0.request.httpBody }, [frozen.requestJSON, frozen.requestJSON])
+            XCTAssertTrue(transport.requests.suffix(2).allSatisfy {
+                $0.request.url?.path.hasSuffix("/replies/original-hosted") == true
+                    && $0.request.url?.host == server.origin.host
+            })
+            let log = try String(contentsOf: root.appendingPathComponent("logs/automation-steps.jsonl"))
+            XCTAssertTrue(log.contains("operation=status; hosted_job=-; http_status=500; request_id=status-500"))
+            XCTAssertTrue(log.contains("operation=submit; hosted_job=-; http_status=502; request_id=acceptance-502"))
+            XCTAssertTrue(log.contains("operation=poll; hosted_job=original-hosted; http_status=504; request_id=poll-504"))
+            XCTAssertTrue(log.contains("server=\(server.rawValue)"))
+            XCTAssertFalse(log.contains("private failure body"))
+        }
+    }
+
+    func testSubmitHTTPFailureBudgetReplaysOnlyOriginalFrozenRequest() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let localID = UUID()
+        let capture = try makeCapture(uid: "pending-submit", messages: [message("q", .customer, "How?", seconds: 0)], targets: ["q"])
+        let store = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
+        let frozen = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .singapore)
+            .freeze(localJobID: localID, capture: capture)
+        let acceptance = json([
+            "jobId": "original-hosted", "status": "queued", "createdAt": "now", "updatedAt": "now",
+            "platform": "pinduoduo", "storeId": "pinduoduo-default",
+            "customerUid": capture.uid, "historyVersion": frozen.historyVersion,
+            "pollUrl": "/api/codex/pinduoduo/v2/replies/original-hosted"
+        ])
+        let transport = RecordingV2Transport(responses: [
+            .success(response(status: 200, body: readyStatusJSON()))
+        ] + Array(repeating: .success(response(status: 502, body: Data())), count: 4) + [
+            .success(response(status: 202, body: acceptance)),
+            .success(response(status: 200, body: completedJSON(jobID: "original-hosted", uid: capture.uid, historyVersion: frozen.historyVersion)))
+        ])
+        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root,
+            client: .init(transport: transport, server: .hongkong),
+            credentials: FixedV2Credential(value: "key"), sleep: { _ in })
+        do {
+            _ = try await generator.generate(jobID: localID, capture: capture)
+            XCTFail("Expected bounded uncertain acceptance recovery")
+        } catch {
+            XCTAssertEqual(error as? PinduoduoV2ClientError, .recoveryPending)
+        }
+        XCTAssertEqual(transport.requests.count, 5)
+        let recovering = try XCTUnwrap(store.load(localID))
+        XCTAssertEqual(recovering.phase, .recoveryRequired)
+        XCTAssertNil(recovering.hostedJobID)
+        XCTAssertEqual(recovering.requestJSON, frozen.requestJSON)
+        _ = try await generator.generate(jobID: localID, capture: capture)
+        let posts = transport.requests.filter { $0.request.httpMethod == "POST" }
+        XCTAssertEqual(posts.count, 5)
+        XCTAssertTrue(posts.allSatisfy { $0.request.url?.host == PinduoduoV2Server.singapore.origin.host
+            && $0.request.httpBody == frozen.requestJSON })
+        XCTAssertEqual(try store.load(localID)?.hostedJobID, "original-hosted")
+    }
+
+    func testPollHTTPFailureBudgetPreservesOriginalRecoveryBinding() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let localID = UUID()
+        let capture = try makeCapture(uid: "pending", messages: [message("q", .customer, "How?", seconds: 0)], targets: ["q"])
+        let store = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
+        var record = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .hongkong)
+            .freeze(localJobID: localID, capture: capture)
+        record.hostedJobID = "original-hosted"
+        record.pollURL = "/api/codex/pinduoduo/v2/replies/original-hosted"
+        record.phase = .accepted
+        try store.save(record)
+        let transport = RecordingV2Transport(responses: Array(repeating: .success(response(status: 503, body: Data())), count: 4) + [
+            .success(response(status: 200, body: completedJSON(jobID: "original-hosted", uid: capture.uid, historyVersion: record.historyVersion)))
+        ])
+        let generator = PinduoduoV2ReplyGenerator(rootDirectory: root,
+            client: .init(transport: transport, server: .singapore),
+            credentials: FixedV2Credential(value: "key"), sleep: { _ in })
+        do {
+            _ = try await generator.generate(jobID: localID, capture: capture)
+            XCTFail("Expected bounded recovery")
+        } catch {
+            XCTAssertEqual(error as? PinduoduoV2ClientError, .recoveryPending)
+        }
+        XCTAssertEqual(transport.requests.count, 4)
+        let recovering = try XCTUnwrap(store.load(localID))
+        XCTAssertEqual(recovering.phase, .recoveryRequired)
+        XCTAssertEqual(recovering.hostedJobID, "original-hosted")
+        XCTAssertEqual(recovering.requestJSON, record.requestJSON)
+        _ = try await generator.generate(jobID: localID, capture: capture)
+        XCTAssertEqual(transport.requests.count, 5)
+        XCTAssertTrue(transport.requests.allSatisfy {
+            $0.request.httpMethod == "GET" && $0.request.url?.host == PinduoduoV2Server.hongkong.origin.host
+                && $0.request.url?.path.hasSuffix("/replies/original-hosted") == true
+        })
     }
 
     func testUndecodableAcceptanceRetriesSameRequestAndLogsOnlyFieldPath() async throws {

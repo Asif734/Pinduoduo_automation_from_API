@@ -119,6 +119,57 @@ final class AutoReplySchedulerTests: XCTestCase {
             "Cursor filtering must not fabricate submission, closure or delivery")
     }
 
+    func testFreshReadyRepliesPrecedeEightRepeatedlyFailingCustomers() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var state = AutoReplyPersistentState.empty
+        for index in 0..<14 {
+            let uid = "customer-\(index)"
+            state.jobs.append(AutoReplyJob(id: UUID(), uid: uid, sequence: index + 1, state: .ready,
+                capture: try makeFrozenCapture(uid: uid, ids: ["message-\(index)"], after: .empty),
+                reply: "reply-\(index)", deliveryOutcome: index < 8 ? .notSent : nil,
+                confirmedServiceMessageID: nil, retries: 0, nextAttemptAt: nil,
+                lastError: index < 8 ? "recipient mismatch" : nil, stageAttempt: index < 8 ? 3 : 0))
+        }
+        state.nextSequence = 14
+        let store = AutoReplyStore(rootDirectory: root)
+        try store.save(state)
+        let driver = ControlledAutoReplyDriver(capturesByUID: [:])
+        let scheduler = try AutoReplyScheduler(driver: driver,
+            generator: ControlledReplyGenerator(delayNanoseconds: 0), store: store)
+        scheduler.start()
+        defer { scheduler.stop() }
+        for _ in 0..<40 where driver.sendCallCount < 6 { await scheduler.tick() }
+        XCTAssertEqual(driver.sentTexts, (8..<14).map { "reply-\($0)" })
+        XCTAssertTrue(scheduler.jobs.prefix(8).allSatisfy { $0.state == .ready && $0.stageAttempt == 3 })
+    }
+
+    func testFiveFailedLookupsParkAndOneVerifiedObservationRearmsOnlyOnce() async throws {
+        let uid = "PDD-NAME-parked"
+        let clock = SchedulerTestClock(Date(timeIntervalSince1970: 100))
+        let f = try SchedulerFixture(capturesByUID: [uid: [["A"]]], now: { clock.value })
+        f.driver.discoveries = [.init(uid: uid, hasUnreadEvidence: true)]
+        f.driver.deliveryResults = Array(repeating: .failedBeforeSend("recipient mismatch"), count: 10)
+        for seconds in [100.0, 105, 120, 150, 210] {
+            clock.value = Date(timeIntervalSince1970: seconds)
+            await f.runTicks(12)
+        }
+        XCTAssertEqual(f.driver.sendCallCount, 5)
+        XCTAssertNotNil(f.scheduler.jobs.first?.deliveryParkedAt)
+        XCTAssertEqual(f.scheduler.answeredCursor(uid), .empty)
+        f.driver.discoveries = [.init(uid: uid, hasUnreadEvidence: false, freshVerifiedMessageIDs: ["A"])]
+        f.scheduler.requestAXRefresh()
+        await f.runTicks(4)
+        XCTAssertNil(f.scheduler.jobs.first?.deliveryParkedAt)
+        XCTAssertEqual(f.driver.sendCallCount, 5, "Reactivation preserves the cooldown")
+        for seconds in [330.0, 335, 350, 380, 440, 561] {
+            clock.value = Date(timeIntervalSince1970: seconds)
+            await f.runTicks(12)
+        }
+        XCTAssertEqual(f.driver.sendCallCount, 10)
+        XCTAssertNotNil(f.scheduler.jobs.first?.deliveryParkedAt)
+    }
+
     func testReadyReplyPrecedesAnotherCustomersTailScan() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -779,7 +830,7 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertTrue(generator.targetIDs.isEmpty)
     }
 
-    func testAbsentCustomerReplyExpiresAtTenMinutesWithoutBeingMarkedSent() async throws {
+    func testAbsentCustomerReplyParksAtTenMinutesWithoutBeingMarkedSent() async throws {
         let f = try CustomerAbsenceFixture()
         defer { f.scheduler.stop(); f.clean() }
         await f.discover(at: 100)
@@ -787,19 +838,19 @@ final class AutoReplySchedulerTests: XCTestCase {
         await f.discover(at: 699)
         XCTAssertEqual(f.scheduler.jobs[0].state, .ready)
         await f.discover(at: 700)
-        XCTAssertEqual(f.scheduler.jobs[0].state, .completed)
+        XCTAssertEqual(f.scheduler.jobs[0].state, .ready)
         XCTAssertEqual(f.scheduler.jobs[0].deliveryOutcome, .notSent)
-        XCTAssertNotNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNotNil(f.scheduler.jobs[0].absenceParkedAt)
         XCTAssertEqual(f.scheduler.answeredCursor(f.uid), .empty)
         XCTAssertEqual(f.scheduler.jobs[1].state, .ready, "Another customer must remain untouched")
         XCTAssertEqual(f.driver.sendCallCount, 0)
         let closed = try await CustomerTransferPolicyStore.shared.closedMessageIDs(root: f.root, uid: f.uid)
-        XCTAssertTrue(closed.contains("old-message"))
+        XCTAssertFalse(closed.contains("old-message"))
         let log = try String(contentsOf: f.root.appendingPathComponent("logs/automation-steps.jsonl"))
-        XCTAssertTrue(log.contains("reply-omitted-customer-absent"))
+        XCTAssertTrue(log.contains("reply-parked-customer-absent"))
     }
 
-    func testPendingCaptureExpiresAfterTenMinutesOfVerifiedAbsenceAcrossRestart() async throws {
+    func testPendingCaptureParksAfterTenMinutesOfVerifiedAbsenceAcrossRestart() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let locator = PDDConversationLocator(nickname: "gone***")
@@ -845,9 +896,10 @@ final class AutoReplySchedulerTests: XCTestCase {
         restarted.start()
         await restarted.tick()
 
-        XCTAssertTrue(try store.load().pendingCaptureRequests.isEmpty)
+        XCTAssertNotNil(try store.load().pendingCaptureRequests.first?.absenceParkedAt)
+        XCTAssertEqual(try store.load().pendingCaptureRequests.first?.id, request.id)
         let omitted = try await CustomerTransferPolicyStore.shared.closedMessageIDs(root: root, uid: uid)
-        XCTAssertEqual(omitted, ["old"])
+        XCTAssertTrue(omitted.isEmpty)
         XCTAssertTrue(restarted.jobs.isEmpty)
         XCTAssertTrue(generator.targetIDs.isEmpty)
     }
@@ -860,7 +912,7 @@ final class AutoReplySchedulerTests: XCTestCase {
         await f.discover(at: 100)
         await f.discover(at: 5000)
         XCTAssertNil(f.scheduler.jobs[0].customerMissingSince)
-        XCTAssertNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNil(f.scheduler.jobs[0].absenceParkedAt)
         XCTAssertEqual(f.scheduler.jobs[0].state, .ready)
     }
 
@@ -872,12 +924,12 @@ final class AutoReplySchedulerTests: XCTestCase {
         f.driver.visibleLocators = [.init(nickname: "A***")]
         await f.discover(at: 700)
         XCTAssertNil(f.scheduler.jobs[0].customerMissingSince)
-        XCTAssertNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNil(f.scheduler.jobs[0].absenceParkedAt)
         XCTAssertEqual(f.scheduler.jobs[0].state, .ready)
         f.driver.visibleLocators = [.init(nickname: "游客")]
         await f.discover(at: 5000)
         XCTAssertNil(f.scheduler.jobs[0].customerMissingSince)
-        XCTAssertNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNil(f.scheduler.jobs[0].absenceParkedAt)
     }
 
     func testUnreadableListInterruptsContinuousAbsenceAndAllowsRetry() async throws {
@@ -887,16 +939,16 @@ final class AutoReplySchedulerTests: XCTestCase {
         f.driver.visibleLocators = nil
         await f.discover(at: 700)
         XCTAssertNil(f.scheduler.jobs[0].customerMissingSince)
-        XCTAssertNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNil(f.scheduler.jobs[0].absenceParkedAt)
         f.driver.visibleLocators = [f.otherLocator]
         await f.discover(at: 800)
         await f.discover(at: 1399)
-        XCTAssertNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNil(f.scheduler.jobs[0].absenceParkedAt)
         await f.discover(at: 1400)
-        XCTAssertNotNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNotNil(f.scheduler.jobs[0].absenceParkedAt)
     }
 
-    func testOmittedGenerationReleasesCapacityForAnotherCustomer() async throws {
+    func testParkedGenerationReleasesCapacityForAnotherCustomer() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let gone = PDDConversationLocator(nickname: "gone***")
@@ -926,7 +978,7 @@ final class AutoReplySchedulerTests: XCTestCase {
         clock.value = Date(timeIntervalSince1970: 700)
         scheduler.requestAXRefresh()
         await scheduler.tick()
-        XCTAssertNotNil(scheduler.jobs[0].omittedAt)
+        XCTAssertNotNil(scheduler.jobs[0].absenceParkedAt)
         scheduler.setDeliveryEnabled(true)
         for _ in 0..<40 {
             await scheduler.tick()
@@ -947,9 +999,9 @@ final class AutoReplySchedulerTests: XCTestCase {
         f.driver.visibleLocators = []
         await f.discover(at: 600)
         await f.discover(at: 1199)
-        XCTAssertNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNil(f.scheduler.jobs[0].absenceParkedAt)
         await f.discover(at: 1200)
-        XCTAssertNotNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNotNil(f.scheduler.jobs[0].absenceParkedAt)
     }
 
     func testUnknownConversationListCannotExpireCustomers() async throws {
@@ -959,10 +1011,10 @@ final class AutoReplySchedulerTests: XCTestCase {
         await f.discover(at: 100)
         await f.discover(at: 5000)
         XCTAssertNil(f.scheduler.jobs[0].customerMissingSince)
-        XCTAssertNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertNil(f.scheduler.jobs[0].absenceParkedAt)
     }
 
-    func testAbsenceTimerSurvivesRestartAndClosesOCROriginalAndAlias() async throws {
+    func testAbsenceTimerSurvivesRestartAndRetainsOCROriginalAndAlias() async throws {
         let f = try CustomerAbsenceFixture(messageID: "ocr-provisional-old")
         defer { f.scheduler.stop(); f.clean() }
         await f.discover(at: 100)
@@ -979,33 +1031,31 @@ final class AutoReplySchedulerTests: XCTestCase {
         restarted.setDeliveryEnabled(false)
         restarted.start()
         await restarted.tick()
-        XCTAssertNotNil(restarted.jobs[0].omittedAt)
+        XCTAssertNotNil(restarted.jobs[0].absenceParkedAt)
         let closed = try await CustomerTransferPolicyStore.shared.closedMessageIDs(root: f.root, uid: f.uid)
-        XCTAssertTrue(closed.contains("ocr-provisional-old"))
-        XCTAssertTrue(closed.contains("middlePanel_list_actual"))
+        XCTAssertFalse(closed.contains("ocr-provisional-old"))
+        XCTAssertFalse(closed.contains("middlePanel_list_actual"))
         XCTAssertEqual(try f.store.load().provisionalReceiptsByUID[f.uid]?.first?.answered, false)
     }
 
-    func testNewCustomerMessageAfterOmissionIsProcessedWithoutRevivingOldReply() async throws {
+    func testVerifiedReturnReactivatesParkedReply() async throws {
         let f = try CustomerAbsenceFixture()
         defer { f.scheduler.stop(); f.clean() }
         await f.discover(at: 100)
         await f.discover(at: 700)
-        f.clock.value = Date(timeIntervalSince1970: 701)
+        XCTAssertNotNil(f.scheduler.jobs[0].absenceParkedAt)
         f.driver.visibleLocators = [f.locator, f.otherLocator]
-        f.driver.discoveries = [.init(uid: f.uid, hasUnreadEvidence: true)]
+        f.driver.discoveries = [.init(uid: f.uid, hasUnreadEvidence: false, freshVerifiedMessageIDs: ["old-message"])]
+        await f.discover(at: 701)
+        XCTAssertNil(f.scheduler.jobs[0].absenceParkedAt)
         f.scheduler.setDeliveryEnabled(true)
-        f.scheduler.requestAXRefresh()
-        for _ in 0..<60 {
+        for _ in 0..<30 {
             await f.scheduler.tick()
-            if f.scheduler.jobs.contains(where: { $0.uid == f.uid && $0.deliveryOutcome == .sent }) { break }
+            if f.scheduler.jobs[0].deliveryOutcome == .sent { break }
             try await Task.sleep(for: .milliseconds(2))
         }
-        XCTAssertTrue(f.generator.targetIDs.contains(["new-message"]))
-        XCTAssertFalse(f.generator.targetIDs.contains(["old-message", "new-message"]))
-        XCTAssertFalse(f.driver.sentTexts.contains("old generated reply"))
-        XCTAssertTrue(f.scheduler.jobs.contains { $0.uid == f.uid && $0.deliveryOutcome == .sent })
-        XCTAssertNotNil(f.scheduler.jobs[0].omittedAt)
+        XCTAssertTrue(f.driver.sentTexts.contains("old generated reply"))
+        XCTAssertEqual(f.scheduler.jobs[0].deliveryOutcome, .sent)
     }
 
     func testHungGenerationReleasesOnlySlotSoOtherCustomerCompletes() async throws {
@@ -1857,6 +1907,146 @@ final class AutoReplySchedulerTests: XCTestCase {
         XCTAssertEqual(scheduler.jobs.first?.videoAttachments.map(\.messageID), ["video-1"])
         let log = try String(contentsOf: root.appendingPathComponent("logs/automation-steps.jsonl"))
         XCTAssertTrue(log.contains("prepared_frames=8"))
+    }
+
+    func testVerifiedVideoAndLaterTextCombineBeforeNextHostedGenerationAcrossRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = try preparedVideoFollowupState(root: root)
+        let video = state.jobs[1]
+        let store = AutoReplyStore(rootDirectory: root)
+        try store.save(state)
+        let driver = ControlledAutoReplyDriver(capturesByUID: [:])
+        let generator = ActiveDeliveryOrderingGenerator()
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: generator, store: store)
+        scheduler.start()
+        await scheduler.tick()
+        scheduler.stop()
+
+        let saved = try store.load()
+        XCTAssertEqual(saved.jobs.count, 2)
+        XCTAssertEqual(saved.jobs[0].reply, "first video reply")
+        XCTAssertEqual(saved.jobs[0].deliveryOutcome, .sent)
+        XCTAssertEqual(saved.jobs[1].id, video.id)
+        XCTAssertEqual(saved.jobs[1].capture.batch?.events.map(\.messageID), ["video-4", "text-5"])
+        XCTAssertEqual(saved.jobs[1].videoAttachments, video.capture.videoAttachments)
+        XCTAssertTrue(saved.pendingCaptureRequests.isEmpty)
+        XCTAssertTrue(driver.mediaCaptureIDs.isEmpty, "Already prepared video must be reused")
+        XCTAssertTrue(generator.captures.isEmpty, "Persist consolidated targets before dispatch")
+
+        let restartedGenerator = ActiveDeliveryOrderingGenerator()
+        let restarted = try AutoReplyScheduler(driver: driver, generator: restartedGenerator, store: store)
+        restarted.start(); defer { restarted.stop() }
+        for _ in 0..<40 {
+            await restarted.tick()
+            if restarted.jobs.allSatisfy({ $0.state == .completed }) { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertEqual(restartedGenerator.captures.map { $0.batch?.events.map(\.messageID) }, [["video-4", "text-5"]])
+        XCTAssertEqual(driver.sentTexts, ["reply:text-5,video-4"])
+        XCTAssertEqual(restarted.jobs.count, 2)
+        XCTAssertEqual(restarted.jobs[1].deliveryOutcome, .sent)
+    }
+
+    func testPreparedVideoFollowupPreservesAlreadyFrozenRequest() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = try preparedVideoFollowupState(root: root)
+        let video = state.jobs[1]
+        let store = AutoReplyStore(rootDirectory: root)
+        try store.save(state)
+        let outbox = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
+        let frozen = try PinduoduoV2RequestBuilder(rootDirectory: root, now: { Date(timeIntervalSince1970: 10) })
+            .freeze(localJobID: video.id, capture: video.capture)
+        try outbox.save(frozen)
+        let driver = ControlledAutoReplyDriver(capturesByUID: [:])
+        let generator = ActiveDeliveryOrderingGenerator()
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: generator, store: store)
+        scheduler.start(); defer { scheduler.stop() }
+
+        for _ in 0..<40 {
+            await scheduler.tick()
+            if driver.sendCallCount == 2 { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertEqual(generator.captures.map { $0.batch?.events.map(\.messageID) }, [["video-4"], ["text-5"]])
+        XCTAssertEqual(try outbox.load(video.id), frozen)
+        XCTAssertEqual(scheduler.jobs.first(where: { $0.id == video.id })?.capture.batch, video.capture.batch)
+    }
+
+    func testPreparedVideoFollowupKeepsEarlierDraftAndOtherCustomerMoving() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var state = try preparedVideoFollowupState(root: root, priorDelivered: false)
+        let other = try makeFrozenCapture(uid: "GZC-000002", ids: ["other-question"], after: .empty)
+        state.jobs.append(.init(id: UUID(), uid: other.uid, sequence: 5, state: .queued, capture: other,
+            reply: nil, deliveryOutcome: nil, confirmedServiceMessageID: nil, retries: 0, nextAttemptAt: nil, lastError: nil))
+        state.nextSequence = 5
+        let store = AutoReplyStore(rootDirectory: root)
+        try store.save(state)
+        let driver = ControlledAutoReplyDriver(capturesByUID: [:])
+        let generator = ActiveDeliveryOrderingGenerator()
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: generator, store: store,
+            configuredMaximumConcurrentGenerations: 2, availableMemoryBytes: { 64 << 30 })
+        scheduler.start(); defer { scheduler.stop() }
+
+        await scheduler.tick()
+        for _ in 0..<50 where generator.captures.isEmpty { await Task.yield() }
+        XCTAssertEqual(generator.captures.first?.batch?.customerMessageIDs, ["other-question"])
+        for _ in 0..<40 {
+            await scheduler.tick()
+            if driver.sendCallCount == 3 { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertEqual(scheduler.jobs.count, 3)
+        XCTAssertEqual(generator.captures.map { $0.batch?.events.map(\.messageID) }, [["other-question"], ["video-4", "text-5"]])
+        XCTAssertTrue(driver.mediaCaptureIDs.isEmpty)
+        let sourceReply = try XCTUnwrap(driver.sentTexts.firstIndex(of: "first video reply"))
+        let combinedReply = try XCTUnwrap(driver.sentTexts.firstIndex(of: "reply:text-5,video-4"))
+        XCTAssertLessThan(sourceReply, combinedReply)
+    }
+
+    private func preparedVideoFollowupState(root: URL, priorDelivered: Bool = true) throws -> AutoReplyPersistentState {
+        let uid = "GZC-000001"
+        let messages = [
+            PDDChatMessage(id: "video-3", sender: .customer, content: "[视频]", displayTime: nil, kind: .video, capturedAt: Date(timeIntervalSince1970: 1)),
+            PDDChatMessage(id: "video-4", sender: .customer, content: "[视频]", displayTime: nil, kind: .video, capturedAt: Date(timeIntervalSince1970: 2)),
+            PDDChatMessage(id: "text-5", sender: .customer, content: "check", displayTime: nil, kind: .text, capturedAt: Date(timeIntervalSince1970: 3))
+        ]
+        func capture(through count: Int, after start: Int, prepared: [AutoReplyVideoAttachment] = []) throws -> AutoReplyCapture {
+            let history = Array(messages.prefix(count))
+            let timeline = try AutoReplyTimeline.make(messages: history)
+            let cursor = try XCTUnwrap(timeline.prefixCursor(at: start))
+            return .init(uid: uid, fullHistory: history, batch: try timeline.freeze(after: cursor),
+                customerCursor: timeline.cursor, unexpectedServiceMessageIDs: [], videoAttachments: prepared)
+        }
+        let first = try capture(through: 1, after: 0, prepared: [videoAttachment(messageID: "video-3")])
+        let next = try capture(through: 2, after: 1, prepared: [videoAttachment(messageID: "video-4")])
+        let staged = try capture(through: 3, after: 1)
+        var source = AutoReplyJob(id: UUID(), uid: uid, sequence: 3, state: priorDelivered ? .completed : .ready,
+            capture: first, reply: "first video reply", deliveryOutcome: priorDelivered ? .sent : nil,
+            confirmedServiceMessageID: priorDelivered ? "service-3" : nil, retries: 0, nextAttemptAt: nil, lastError: nil)
+        source.sendWasInvoked = priorDelivered
+        source.supplementCapturePending = true
+        let video = AutoReplyJob(id: UUID(), uid: uid, sequence: 4, state: .queued,
+            capture: next, reply: nil, deliveryOutcome: nil, confirmedServiceMessageID: nil,
+            retries: 0, nextAttemptAt: nil, lastError: nil, videoAttachments: next.videoAttachments)
+        var request = AutoReplyCaptureRequest(uid: uid, kind: .supplement,
+            baseCursor: first.customerCursor, sourceJobID: source.id)
+        request.stagedCapture = staged
+        request.stagedCaptureAt = Date(timeIntervalSince1970: 10)
+        request.remainingMediaMessageIDs = ["video-4"]
+        request.replyTargetsVerified = true
+        var state = AutoReplyPersistentState.empty
+        state.jobs = [source, video]
+        state.nextSequence = 4
+        if priorDelivered { state.answeredCursors[uid] = first.customerCursor }
+        state.pendingCaptureRequests = [request]
+        let receipts = CustomerMessageReceipts(root: root)
+        try receipts.capture(first)
+        if priorDelivered { try receipts.replied(first) }
+        try receipts.capture(staged)
+        return state
     }
 
     func testCompletedVideoQueuesBehindExistingJobForSameUID() async throws {
@@ -3319,7 +3509,7 @@ final class AutoReplySchedulerTests: XCTestCase {
         )
         XCTAssertEqual(f.scheduler.answeredCursor(uid).count, 0)
 
-        clock.value = Date(timeIntervalSince1970: 102)
+        clock.value = Date(timeIntervalSince1970: 106)
         await f.runUntilCompletedJobs(1)
 
         XCTAssertEqual(f.driver.sendCallCount, 2)
@@ -3342,7 +3532,7 @@ final class AutoReplySchedulerTests: XCTestCase {
         ]
 
         await f.runTicks(12)
-        clock.value = Date(timeIntervalSince1970: 102)
+        clock.value = Date(timeIntervalSince1970: 106)
         await f.runTicks(12)
 
         XCTAssertEqual(f.scheduler.jobs.first?.state, .ready)
@@ -3386,12 +3576,12 @@ final class AutoReplySchedulerTests: XCTestCase {
             .failedBeforeSend("目标消息暂未核对成功"), .sent(serviceMessageID: "delivered")]
         await f.runTicks(12)
         XCTAssertEqual(f.scheduler.answeredCursor(uid), .empty)
-        clock.value = Date(timeIntervalSince1970: 102)
+        clock.value = Date(timeIntervalSince1970: 106)
         await f.runTicks(12)
         XCTAssertEqual(f.scheduler.answeredCursor(uid), .empty)
         XCTAssertEqual(f.driver.sendCallCount, 2)
         XCTAssertEqual(f.scheduler.jobs[0].state, .ready)
-        clock.value = Date(timeIntervalSince1970: 118)
+        clock.value = Date(timeIntervalSince1970: 122)
         await f.runUntilCompletedJobs(1)
         XCTAssertEqual(f.driver.sendCallCount, 3)
         XCTAssertEqual(f.scheduler.jobs[0].deliveryOutcome, .sent)

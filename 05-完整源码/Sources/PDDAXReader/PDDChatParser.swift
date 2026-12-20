@@ -3,10 +3,35 @@ import Foundation
 
 enum PDDChatParser {
     static func parse(root: AXNodeSnapshot, capturedAt: Date = Date()) -> PDDChatParseResult {
+        guard let root = activeMessageRoot(in: root) else {
+            return PDDChatParseResult(messages: [], diagnostics: ["聊天消息区域缺失或存在多个区域"])
+        }
         var messages: [PDDChatMessage] = []
         var diagnostics: [String] = []
         visit(root, capturedAt: capturedAt, messages: &messages, diagnostics: &diagnostics)
         return PDDChatParseResult(messages: messages, diagnostics: diagnostics)
+    }
+
+    /// The full AX window can include sidebar records and hidden chat lists.
+    /// Collect messages only from the unique active chat's history when the
+    /// application supplies that structure. Standalone message snapshots are
+    /// also supported for diagnostics and older AX captures.
+    static func activeMessageRoot(in root: AXNodeSnapshot) -> AXNodeSnapshot? {
+        func matches(in node: AXNodeSnapshot, where predicate: (AXNodeSnapshot) -> Bool) -> [AXNodeSnapshot] {
+            if predicate(node) { return [node] }
+            return node.children.flatMap { matches(in: $0, where: predicate) }
+        }
+        func isPane(_ node: AXNodeSnapshot) -> Bool {
+            node.domClasses.contains("middle-panel") || node.domClasses.contains("chat-panel")
+        }
+        func isList(_ node: AXNodeSnapshot) -> Bool {
+            node.domClasses.contains("msg-list") || node.attribute(named: "AXDOMIdentifier") == "msgListContainer"
+        }
+        let panes = matches(in: root, where: isPane)
+        guard panes.count <= 1 else { return nil }
+        let lists = matches(in: panes.first ?? root, where: isList)
+        guard lists.count <= 1 else { return nil }
+        return lists.first ?? panes.first ?? root
     }
 
     static func customerMessageIDs(in root: AXNodeSnapshot) -> Set<String> {
@@ -24,7 +49,8 @@ enum PDDChatParser {
             }
             return node.children.reversed().lazy.compactMap { lastBubble(in: $0) }.first
         }
-        guard let bubble = lastBubble(in: root),
+        guard let activeRoot = activeMessageRoot(in: root),
+              let bubble = lastBubble(in: activeRoot),
               containsClass("buyer-item", in: bubble), !containsClass("cs-item", in: bubble),
               let id = bubble.attribute(named: "AXDOMIdentifier"), nativeMessageMilliseconds(id) != nil,
               case .failure = parseMessage(bubble, capturedAt: .distantPast) else { return nil }

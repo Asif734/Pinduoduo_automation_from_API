@@ -35,7 +35,6 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
     }
 
     func generate(jobID: UUID, capture: AutoReplyCapture) async throws -> CodexReplyResult {
-        let key = try credentials.apiKey()
         let store = PinduoduoV2GenerationOutboxStore(rootDirectory: rootDirectory)
         var record = try PinduoduoV2RequestBuilder(rootDirectory: rootDirectory, now: now, server: currentServer())
             .freeze(localJobID: jobID, capture: capture)
@@ -46,6 +45,11 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
             try store.save(record)
             throw PinduoduoV2ClientError.invalidRequest("\(mediaBindingCode): frozen media request requires review")
         }
+        if record.phase == .failed {
+            throw PinduoduoV2ClientError.jobFailed(
+                code: record.lastErrorCode ?? "CODEX_FAILED", message: record.lastErrorMessage)
+        }
+        let key = try credentials.apiKey()
         guard let server = record.boundServer else {
             throw PinduoduoV2ClientError.invalidRequest("The original hosted server could not be verified. Review this job before retrying.")
         }
@@ -58,42 +62,48 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
 
         if record.hostedJobID == nil {
             try validateFrozenFiles(record.files)
-            _ = try await retryUndecodableResponse(jobID: jobID, uid: capture.uid, deadline: deadline) {
+            _ = try await retryRequest(record: record, operationName: "status", deadline: deadline) {
                 try await client.status(apiKey: key, now: now())
             }
-            var attempt = 0
-            while record.hostedJobID == nil {
-                try Task.checkCancellation()
-                guard now() < deadline else {
+            do {
+                let frozen = record
+                let accepted = try await retryRequest(record: frozen, operationName: "submit", deadline: deadline) {
+                    try await client.submit(frozen, apiKey: key)
+                }
+                record.hostedJobID = accepted.jobId
+                record.pollURL = accepted.pollUrl
+                record.phase = accepted.status == "recovery_required" ? .recoveryRequired : .accepted
+                try store.save(record)
+                // A replay may return an original terminal failure caused
+                // by conflicting input. Preserve its binding and poll the
+                // error; rejected input cannot replace synchronized hashes.
+                if accepted.status != "failed" && accepted.status != "expired" {
+                    try PinduoduoV2HistoryLedger(rootDirectory: rootDirectory, customerUID: record.customerUid, server: server)
+                        .markAccepted(messages: record.messageFingerprints, media: record.mediaFingerprints)
+                }
+            } catch let error as PinduoduoV2ClientError {
+                if case .http(400, let code, _, _, _) = error, code == mediaBindingCode {
+                    record.markInvalidMediaBindings()
+                    try store.save(record)
+                } else if case .http(let status, let code, let message, _, _) = error,
+                          [400, 409, 413, 415].contains(status) {
+                    record.phase = .failed
+                    record.lastErrorCode = code ?? "HTTP_\(status)"
+                    record.lastErrorMessage = message
+                    try store.save(record)
+                } else if error.retryable {
+                    // An interrupted POST may already have been accepted. The
+                    // only permitted recovery is replay of these frozen bytes
+                    // and the existing idempotency key.
                     record.phase = .recoveryRequired
                     try store.save(record)
-                    throw PinduoduoV2ClientError.overallDeadline
-                }
-                do {
-                    let frozen = record
-                    let accepted = try await retryUndecodableResponse(jobID: jobID, uid: capture.uid, deadline: deadline) {
-                        try await client.submit(frozen, apiKey: key)
-                    }
-                    record.hostedJobID = accepted.jobId
-                    record.pollURL = accepted.pollUrl
-                    record.phase = accepted.status == "recovery_required" ? .recoveryRequired : .accepted
+                    throw PinduoduoV2ClientError.recoveryPending
+                } else if case .invalidJSON = error {
+                    record.phase = .recoveryRequired
                     try store.save(record)
-                    // A replay may return an original terminal failure caused
-                    // by conflicting input. Preserve its binding and poll the
-                    // error; rejected input cannot replace synchronized hashes.
-                    if accepted.status != "failed" && accepted.status != "expired" {
-                        try PinduoduoV2HistoryLedger(rootDirectory: rootDirectory, customerUID: record.customerUid, server: server)
-                            .markAccepted(messages: record.messageFingerprints, media: record.mediaFingerprints)
-                    }
-                } catch let error as PinduoduoV2ClientError {
-                    if case .http(400, let code, _, _) = error, code == mediaBindingCode {
-                        record.markInvalidMediaBindings()
-                        try store.save(record)
-                    }
-                    guard error.retryable else { throw error }
-                    attempt += 1
-                    try await backoff(attempt: attempt, minimum: error.retryAfter)
+                    throw PinduoduoV2ClientError.recoveryPending
                 }
+                throw error
             }
         }
 
@@ -102,7 +112,6 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
               let pollURL = URL(string: pollString) else {
             throw PinduoduoV2ClientError.invalidResponse("Accepted outbox is missing its hosted job binding")
         }
-        var transientAttempt = 0
         while true {
             try Task.checkCancellation()
             guard now() < deadline else {
@@ -111,11 +120,10 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
                 throw PinduoduoV2ClientError.overallDeadline
             }
             do {
-                let job = try await retryUndecodableResponse(jobID: jobID, uid: capture.uid, deadline: deadline) {
+                let job = try await retryRequest(record: record, operationName: "poll", deadline: deadline) {
                     try await client.poll(url: pollURL, expectedJobID: hostedJobID,
                         customerUID: record.customerUid, historyVersion: record.historyVersion, apiKey: key)
                 }
-                transientAttempt = 0
                 switch job.status {
                 case "queued", "processing":
                     if record.phase == .recoveryRequired { throw PinduoduoV2ClientError.recoveryPending }
@@ -123,6 +131,8 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
                 case "recovery_required":
                     record.phase = .recoveryRequired
                     try store.save(record)
+                    AutomationStepLog.record(root: rootDirectory, uid: record.customerUid,
+                        step: "hosted-recovery-required", detail: operationDetail(record, operationName: "poll"))
                     throw PinduoduoV2ClientError.recoveryPending
                 case "completed":
                     guard let binding = job.binding,
@@ -154,6 +164,7 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
                     let code = job.error?.code ?? "CODEX_FAILED"
                     record.phase = .failed
                     record.lastErrorCode = code
+                    record.lastErrorMessage = job.error?.message
                     try store.save(record)
                     throw PinduoduoV2ClientError.jobFailed(code: code, message: job.error?.message)
                 case "expired":
@@ -167,33 +178,55 @@ struct PinduoduoV2ReplyGenerator: DurableJobAutoReplyGenerating, AutoReplyGenera
                 try store.save(record)
                 throw PinduoduoV2ClientError.expired
             } catch let error as PinduoduoV2ClientError where error.retryable {
-                transientAttempt += 1
-                try await backoff(attempt: transientAttempt, minimum: error.retryAfter)
+                record.phase = .recoveryRequired
+                try store.save(record)
+                throw PinduoduoV2ClientError.recoveryPending
             }
         }
     }
 
-    private func retryUndecodableResponse<Value>(jobID: UUID, uid: String, deadline: Date,
-        operation: () async throws -> Value) async throws -> Value {
+    private func retryRequest<Value>(
+        record: PinduoduoV2GenerationOutboxRecord,
+        operationName: String,
+        deadline: Date,
+        operation: () async throws -> Value
+    ) async throws -> Value {
         var retries = 0
+        var decodeRetries = 0
+        let detail = operationDetail(record, operationName: operationName)
         while true {
             try Task.checkCancellation()
+            guard now() < deadline else { throw PinduoduoV2ClientError.overallDeadline }
             do { return try await operation() }
             catch let error as PinduoduoV2ClientError {
-                guard case .invalidJSON = error, retries < 2, now() < deadline else { throw error }
+                if case .http(let status, _, _, _, let requestID) = error {
+                    AutomationStepLog.record(root: rootDirectory, uid: record.customerUid, step: "hosted-http-error",
+                        detail: "\(detail); http_status=\(status); request_id=\(requestID ?? "-"); attempt=\(retries + 1)")
+                } else if case .transport = error {
+                    AutomationStepLog.record(root: rootDirectory, uid: record.customerUid, step: "hosted-transport-error",
+                        detail: "\(detail); attempt=\(retries + 1)")
+                }
+
+                if case .invalidJSON = error, decodeRetries < 2 {
+                    decodeRetries += 1
+                    AutomationStepLog.record(root: rootDirectory, uid: record.customerUid, step: "hosted-response-decode-retry",
+                        detail: "\(detail); \(error.localizedDescription)")
+                } else if !error.retryable {
+                    throw error
+                }
+                guard retries < 3, now() < deadline else { throw error }
                 retries += 1
-                AutomationStepLog.record(root: rootDirectory, uid: uid, step: "hosted-response-decode-retry",
-                    detail: "job=\(jobID); \(error.localizedDescription)")
-                try await backoff(attempt: retries)
-                guard now() < deadline else { throw error }
+                let seconds = min(30.0, pow(2.0, Double(retries - 1)))
+                let jitter = Double.random(in: 0...(seconds * 0.25))
+                let delay = max(seconds + jitter, error.retryAfter ?? 0)
+                guard delay < deadline.timeIntervalSince(now()) else { throw PinduoduoV2ClientError.overallDeadline }
+                try await sleep(.milliseconds(Int(delay * 1_000)))
             }
         }
     }
 
-    private func backoff(attempt: Int, minimum: TimeInterval? = nil) async throws {
-        let seconds = min(30.0, pow(2.0, Double(max(0, attempt - 1))))
-        let jitter = Double.random(in: 0...(seconds * 0.25))
-        try await sleep(.milliseconds(Int(max(seconds + jitter, minimum ?? 0) * 1_000)))
+    private func operationDetail(_ record: PinduoduoV2GenerationOutboxRecord, operationName: String) -> String {
+        "job=\(record.localJobID); server=\(record.boundServer?.rawValue ?? "-"); operation=\(operationName); hosted_job=\(record.hostedJobID ?? "-")"
     }
 
     private func validateFrozenFiles(_ files: [PinduoduoV2FrozenFile]) throws {

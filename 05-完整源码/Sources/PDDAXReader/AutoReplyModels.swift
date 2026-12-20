@@ -209,6 +209,11 @@ struct AutoReplyJob: Codable, Equatable, Sendable, Identifiable {
     var nextAttemptAt: Date?
     var lastError: String?
     var customerMissingSince: Date? = nil
+    var absenceParkedAt: Date? = nil
+    var deliveryParkedAt: Date? = nil
+    var deliveryFailureStreak: Int? = nil
+    var deliveryRetryEvidenceIDs: Set<String>? = nil
+    var hostedRecoveryChecks: Int? = nil
     var omittedAt: Date? = nil
     var customerRevision: Int
     var revision: AutoReplyRevision
@@ -292,7 +297,7 @@ struct AutoReplyJob: Codable, Equatable, Sendable, Identifiable {
         case imageCaptureAttempted
         case replyAction, transferReason
         case hostedGeneration
-        case customerMissingSince, omittedAt
+        case customerMissingSince, omittedAt, absenceParkedAt, deliveryParkedAt, deliveryFailureStreak, deliveryRetryEvidenceIDs, hostedRecoveryChecks
     }
 
     init(from decoder: Decoder) throws {
@@ -318,6 +323,11 @@ struct AutoReplyJob: Codable, Equatable, Sendable, Identifiable {
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
         customerMissingSince = try container.decodeIfPresent(Date.self, forKey: .customerMissingSince)
         omittedAt = try container.decodeIfPresent(Date.self, forKey: .omittedAt)
+        absenceParkedAt = try container.decodeIfPresent(Date.self, forKey: .absenceParkedAt)
+        deliveryParkedAt = try container.decodeIfPresent(Date.self, forKey: .deliveryParkedAt)
+        deliveryFailureStreak = try container.decodeIfPresent(Int.self, forKey: .deliveryFailureStreak)
+        deliveryRetryEvidenceIDs = try container.decodeIfPresent(Set<String>.self, forKey: .deliveryRetryEvidenceIDs)
+        hostedRecoveryChecks = try container.decodeIfPresent(Int.self, forKey: .hostedRecoveryChecks)
         customerRevision = try container.decodeIfPresent(Int.self, forKey: .customerRevision) ?? 1
         revision = try container.decodeIfPresent(AutoReplyRevision.self, forKey: .revision)
             ?? AutoReplyRevision.derived(from: capture, legacyOrdinal: customerRevision)
@@ -386,6 +396,8 @@ struct AutoReplyTransferTask: Codable, Equatable, Sendable, Identifiable {
     var submission: PDDReplyThenTransferAttempt? = nil
     var verificationChecks: Int? = nil
     var verificationRequiredAt: Date? = nil
+    var verificationEvidenceIDs: Set<String>? = nil
+    var absenceParkedAt: Date? = nil
     var precommitFailures: Int? = nil
     var rejectedRecipient: String? = nil
     var officialEscalation: PDDOfficialEscalation? = nil
@@ -419,6 +431,7 @@ struct AutoReplyCaptureRequest: Codable, Equatable, Sendable, Identifiable {
     var nextAttemptAt: Date?
     var failureCount: Int? = nil
     var customerMissingSince: Date? = nil
+    var absenceParkedAt: Date? = nil
     var verifiedMessageIDs: Set<String>? = nil
     var stagedCapture: AutoReplyCapture? = nil
     var stagedCaptureAt: Date? = nil
@@ -446,7 +459,7 @@ struct AutoReplyCaptureRequest: Codable, Equatable, Sendable, Identifiable {
     }
 
     func isDue(at date: Date) -> Bool {
-        customerMissingSince == nil && (nextAttemptAt.map { $0 <= date } ?? true)
+        absenceParkedAt == nil && customerMissingSince == nil && (nextAttemptAt.map { $0 <= date } ?? true)
     }
 }
 

@@ -15,7 +15,7 @@ enum PinduoduoV2TimestampRepair {
               original.localJobID == job.id, original.customerUid == job.uid,
               original.files.isEmpty else { return nil }
         let request = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: original.requestJSON)
-        guard request.media.isEmpty, request.customerUid == job.uid,
+        guard request.media.isEmpty, request.referencedMediaIds?.isEmpty != false, request.customerUid == job.uid,
               Set(request.targetMessageIds) == job.capture.batch?.customerMessageIDs else { return nil }
         let ledger = try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: job.uid, server: original.boundServer).snapshot()
         var canonical: [String: PinduoduoV2Message] = [:]
@@ -39,7 +39,7 @@ enum PinduoduoV2TimestampRepair {
         let corrected = try PinduoduoV2RequestBuilder(rootDirectory: root, server: original.boundServer)
             .freeze(localJobID: id, capture: job.capture)
         let newRequest = try JSONDecoder().decode(PinduoduoV2ReplyRequest.self, from: corrected.requestJSON)
-        guard corrected.files.isEmpty, newRequest.media.isEmpty,
+        guard corrected.files.isEmpty, newRequest.media.isEmpty, newRequest.referencedMediaIds?.isEmpty != false,
               Set(newRequest.targetMessageIds) == Set(request.targetMessageIds),
               newRequest.historyVersion != original.historyVersion,
               newRequest.messages.allSatisfy({ message in

@@ -10,7 +10,9 @@ struct PDDAXTailEvidence {
 
     static func extract(root: AXNodeSnapshot, capturedAt: Date) -> PDDAXTailEvidence {
         var nodes: [AXNodeSnapshot] = []
-        collectMessageNodes(root, into: &nodes)
+        if let activeRoot = PDDChatParser.activeMessageRoot(in: root) {
+            collectMessageNodes(activeRoot, into: &nodes)
+        }
         let allImageCount = nodes.filter { containsClass("image-msg", in: $0) }.count
         let lastBoundary = nodes.lastIndex { node in
             let hasCustomer = containsClass("buyer-item", in: node)

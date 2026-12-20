@@ -3,6 +3,19 @@ import XCTest
 
 @MainActor
 final class PDDConversationIdentityTests: XCTestCase {
+    func testIndependentStableIDCanRepairFullyVisibleUnanchoredNamedHistory() throws {
+        let root = temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let registry = PDDConversationIdentityStore(root: root)
+        let canonical = PDDConversationKey.make(locator: .init(domIdentifier: "customer-A", nickname: "A***"))
+        let alias = PDDConversationKey.make(locator: .init(nickname: "A**"))
+        try registry.remember(uid: canonical, messageIDs: ["old"], stableID: "customer-A", boundary: nil)
+        try registry.remember(uid: alias, messageIDs: ["new", "latest"], stableID: nil, boundary: nil)
+        XCTAssertThrowsError(try registry.reconcileVerifiedThread(messageIDs: ["old", "new", "latest"], stableID: nil, boundary: nil))
+        XCTAssertThrowsError(try registry.reconcileVerifiedThread(messageIDs: ["old", "new"], stableID: "customer-A", boundary: nil))
+        let repair = try registry.reconcileVerifiedThread(messageIDs: ["old", "new", "latest"], stableID: "customer-A", boundary: nil)
+        XCTAssertEqual(repair?.canonicalUID, canonical)
+        XCTAssertEqual(try registry.canonicalUID(alias), canonical)
+    }
     func testVerifiedThreadRepairsNamedSingletonCreatedByPartialRead() throws {
         let root = temporary(); defer { try? FileManager.default.removeItem(at: root) }
         let registry = PDDConversationIdentityStore(root: root)
@@ -547,6 +560,51 @@ final class PDDConversationIdentityTests: XCTestCase {
         XCTAssertEqual(scheduler.jobs.count, 1)
         XCTAssertEqual(scheduler.jobs[0].state, .failed)
         XCTAssertEqual(scheduler.jobs[0].deliveryOutcome, .notSent)
+        XCTAssertNil(try receipts.receipts(uid: alias)["new"]?.replySentAt)
+        XCTAssertNotNil(try receipts.receipts(uid: alias)["new"]?.closedAt)
+    }
+
+    func testCanonicalReadyDraftIsReusedForCoveredAliasTarget() async throws {
+        let root = temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let canonical = PDDConversationKey.make(locator: .init(nickname: "A***"))
+        let alias = PDDConversationIdentityStore.anchoredUID(messageIDs: ["new"])
+        let registry = PDDConversationIdentityStore(root: root)
+        try registry.remember(uid: canonical, messageIDs: ["old"], stableID: nil, boundary: nil)
+        try registry.remember(uid: alias, messageIDs: ["new"], stableID: nil, boundary: nil, provisional: true)
+        _ = try registry.reconcileVerifiedThread(messageIDs: ["old", "new"], stableID: nil, boundary: nil)
+        let history = [message("new", "question")]
+        let timeline = try AutoReplyTimeline.make(messages: history)
+        let batch = try XCTUnwrap(timeline.freeze(after: .empty))
+        func draft(_ uid: String, _ sequence: Int, _ text: String) -> AutoReplyJob {
+            let capture = AutoReplyCapture(uid: uid, fullHistory: history, batch: batch,
+                customerCursor: timeline.cursor, unexpectedServiceMessageIDs: [])
+            return .init(id: UUID(), uid: uid, sequence: sequence, state: .ready,
+                capture: capture, reply: text, deliveryOutcome: .notSent,
+                confirmedServiceMessageID: nil, retries: 0, nextAttemptAt: nil, lastError: nil)
+        }
+        let original = draft(canonical, 1, "existing canonical draft")
+        let duplicate = draft(alias, 2, "duplicate alias draft")
+        let receipts = CustomerMessageReceipts(root: root)
+        try receipts.capture(original.capture)
+        try receipts.capture(duplicate.capture)
+        var state = AutoReplyPersistentState()
+        state.jobs = [original, duplicate]; state.nextSequence = 2
+        let store = AutoReplyStore(rootDirectory: root)
+        try store.save(state)
+        let driver = SchedulerDriver()
+        let generator = RecordingGenerator()
+        let scheduler = try AutoReplyScheduler(driver: driver, generator: generator, store: store)
+        try scheduler.reconcileVisibleIdentity(in: tree("A***", ids: []))
+        XCTAssertEqual(scheduler.jobs.count, 2)
+        XCTAssertEqual(scheduler.jobs[0].id, original.id)
+        XCTAssertEqual(scheduler.jobs[0].state, .ready)
+        XCTAssertEqual(scheduler.jobs[1].state, .failed)
+        scheduler.start()
+        defer { scheduler.stop() }
+        for _ in 0..<12 { await scheduler.tick(); try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(driver.sentTexts, ["existing canonical draft"])
+        let generated = await generator.recorded()
+        XCTAssertTrue(generated.isEmpty)
         XCTAssertNil(try receipts.receipts(uid: alias)["new"]?.replySentAt)
         XCTAssertNotNil(try receipts.receipts(uid: alias)["new"]?.closedAt)
     }

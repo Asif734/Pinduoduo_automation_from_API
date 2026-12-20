@@ -6,6 +6,7 @@ struct AutoReplyDiscovery: Equatable, Sendable {
     let hasUnreadEvidence: Bool
     var hasUncapturedCustomerMessages = false
     var verifiedMessageIDs: Set<String> = []
+    var freshVerifiedMessageIDs: Set<String> = []
     var officialEscalation: PDDOfficialEscalation? = nil
 }
 
@@ -381,6 +382,7 @@ final class AutoReplyScheduler: ObservableObject {
     private var lastTurnWasVerifiedCapture = false
     private var consecutiveSendTurns = 0
     private var lastDiscoveryAt = Date.distantPast
+    private var lastDeliveryReconciliationAt = Date.distantPast
     private var pendingFastDiscoveryAttempts = 0
     private var ordinaryCaptureAuthorizations = Set<String>()
     private var verifiedSubmissionPrefixes: [String: (cursor: AutoReplyCursor, messageIDs: Set<String>)] = [:]
@@ -427,6 +429,14 @@ final class AutoReplyScheduler: ObservableObject {
         }
         concurrencyPolicy = AdaptiveConcurrencyPolicy(physicalMemoryBytes: physicalMemoryBytes)
         state = try store.loadRecoveringInterruptedWork(now: now())
+        var migratedDeliveryParking = false
+        for index in state.jobs.indices where state.jobs[index].state == .ready
+            && state.jobs[index].stageAttempt >= TaskFailurePolicy.retryDelays.count
+            && state.jobs[index].deliveryFailureStreak == nil {
+            state.jobs[index].deliveryFailureStreak = state.jobs[index].stageAttempt
+            state.jobs[index].deliveryParkedAt = now()
+            migratedDeliveryParking = true
+        }
         var activeReceiptIDs: [String: Set<String>] = [:]
         for job in state.jobs where [.queued, .generating, .ready, .sending].contains(job.state) {
             activeReceiptIDs[job.uid, default: []].formUnion(job.capture.batch?.customerMessageIDs ?? [])
@@ -446,6 +456,7 @@ final class AutoReplyScheduler: ObservableObject {
         driver.restoreMessageSourceSelectorStates(state.messageSourceSelectorStatesByUID)
         var migratedBlockingState = PDDConversationIdentityRecovery.retireSupersededHandoffs(
             in: &state, root: store.rootDirectory, at: now())
+        migratedBlockingState = migratedBlockingState || migratedDeliveryParking
         if try PDDVideoFallbackRecovery.settleSentFallbacks(in: &state, root: store.rootDirectory, at: now()) {
             migratedBlockingState = true
         }
@@ -491,7 +502,7 @@ final class AutoReplyScheduler: ObservableObject {
                     migratedBlockingState = true
                 }
             } else if job.state == .queued, job.lastError == nil,
-                      record.phase == .recoveryRequired, record.hostedJobID != nil {
+                      record.phase == .recoveryRequired {
                 state.jobs[index].lastError = PinduoduoV2ClientError.recoveryPending.errorDescription
                 migratedBlockingState = true
             }
@@ -990,6 +1001,12 @@ final class AutoReplyScheduler: ObservableObject {
 
             let stagedUIDs = Set(state.pendingCaptureRequests.compactMap { $0.stagedCapture?.uid })
             if consecutiveSendTurns >= 2 {
+                if now().timeIntervalSince(lastDeliveryReconciliationAt) >= 10, let index = nextDeliveryReconciliationIndex() {
+                    consecutiveSendTurns = 0
+                    workTurnsSinceDiscovery += 1
+                    try await reconcileDelivery(at: index)
+                    return
+                }
                 if let index = nextPendingTransferTaskIndex() {
                     consecutiveSendTurns = 0
                     workTurnsSinceDiscovery += 1
@@ -1320,7 +1337,8 @@ final class AutoReplyScheduler: ObservableObject {
             var active = state.jobs.filter { uids.contains($0.uid) && [.queued, .generating, .ready].contains($0.state) && !$0.sendWasInvoked }
             guard active.contains(where: { aliasUIDs.contains($0.uid) }) else { continue }
             identityRecoveryBlockedUIDs.formUnion(uids)
-            if identityRecoveryRetryAt[canonical].map({ $0 > now() }) == true { continue }
+            if identityRecoveryRetryAt[canonical].map({ $0 > now() }) == true,
+               !active.contains(where: { $0.uid == canonical && (try? PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory).load($0.id)) != nil }) { continue }
             do {
                 let covered = Set(try receipts.receipts(uid: canonical).filter { $0.value.replySentAt != nil }.map(\.key))
                     .union(manuallyDeletedMessageIDs(uid: canonical))
@@ -1352,6 +1370,77 @@ final class AutoReplyScheduler: ObservableObject {
                         continue
                     }
                 }
+                // A canonical ready draft already containing all the alias targets
+                // can be delivered using its original hosted generation and receipt.
+                let attempts = PDDTextDeliveryAttemptStore(root: store.rootDirectory)
+                var potentiallySent = Set<String>()
+                for job in state.jobs where uids.contains(job.uid) {
+                    let checkpoint = try attempts.load(job.id)
+                    if job.sendWasInvoked || job.state == .sending || job.deliveryOutcome == .uncertain || checkpoint?.mayHaveSent == true {
+                        potentiallySent.formUnion(job.capture.batch?.customerMessageIDs ?? [])
+                        potentiallySent.formUnion(job.pendingSupplement?.batch?.customerMessageIDs ?? [])
+                    }
+                }
+                potentiallySent.subtract(covered)
+                let canonicalDrafts = active.filter { $0.uid == canonical && $0.state == .ready && $0.reply != nil }
+                var redundantAliases: [AutoReplyJob] = []
+                for alias in active where aliasUIDs.contains(alias.uid) && alias.state != .generating {
+                    let ids = (alias.capture.batch?.customerMessageIDs ?? []).union(alias.pendingSupplement?.batch?.customerMessageIDs ?? [])
+                    guard !ids.isEmpty, ids.isDisjoint(with: potentiallySent), alias.deliveryOutcome != .uncertain,
+                          try attempts.load(alias.id)?.mayHaveSent != true else { continue }
+                    if let draft = canonicalDrafts.first(where: { ids.isSubset(of: $0.capture.batch?.customerMessageIDs ?? []) }),
+                       try attempts.load(draft.id)?.mayHaveSent != true {
+                        redundantAliases.append(alias)
+                    }
+                }
+                if !redundantAliases.isEmpty {
+                    let retired = Set(redundantAliases.map(\.id))
+                    for index in state.jobs.indices where retired.contains(state.jobs[index].id) {
+                        state.jobs[index].state = .failed
+                        state.jobs[index].deliveryOutcome = .notSent
+                        state.jobs[index].nextAttemptAt = nil
+                        state.jobs[index].supplementCapturePending = false
+                        state.jobs[index].lastError = "规范会话已包含相同消息并有待发送回复；保留原回复"
+                    }
+                    state.pendingCaptureRequests.removeAll { request in
+                        request.kind != .videoRecovery && redundantAliases.contains {
+                            $0.uid == request.uid && ($0.id == request.sourceJobID || $0.capture.batch?.endCursor == request.baseCursor)
+                        }
+                    }
+                    for index in state.transferTasks.indices where
+                        state.transferTasks[index].sourceJobID.map({ retired.contains($0) }) == true
+                        && state.transferTasks[index].state == .pending && state.transferTasks[index].submission == nil
+                        && state.transferTasks[index].hostedHandoffStartedAt == nil {
+                        state.transferTasks[index].state = .failed
+                    }
+                    appendEvent(uid: canonical, kind: "identity-alias-existing-ready-reused",
+                        detail: "source_jobs=\(redundantAliases.map { String($0.sequence) }.joined(separator: ",")); canonical draft retained")
+                    syncJobs(); try persist(sendCritical: true)
+                    for alias in redundantAliases {
+                        try receipts.closeSuperseded(uid: alias.uid, messageIDs: (alias.capture.batch?.customerMessageIDs ?? []).union(alias.pendingSupplement?.batch?.customerMessageIDs ?? []), canonicalUID: canonical, at: now())
+                    }
+                    active.removeAll { retired.contains($0.id) }
+                    if !active.contains(where: { aliasUIDs.contains($0.uid) }) {
+                        identityRecoveryBlockedUIDs.subtract(uids)
+                        continue
+                    }
+                }
+                let outbox = PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory)
+                let canonicalHostedWork = active.filter {
+                    $0.uid == canonical && (try? outbox.load($0.id)) != nil
+                }
+                if !canonicalHostedWork.isEmpty {
+                    // Let the original canonical request finish; aliases remain
+                    // isolated until its receipts establish which targets remain.
+                    let canonicalTargets = canonicalHostedWork.reduce(into: Set<String>()) {
+                        $0.formUnion($1.capture.batch?.customerMessageIDs ?? [])
+                    }
+                    if canonicalTargets.isDisjoint(with: potentiallySent) {
+                        identityRecoveryBlockedUIDs.remove(canonical)
+                    }
+                    identityRecoveryRetryAt[canonical] = now().addingTimeInterval(15)
+                    continue
+                }
                 guard !active.contains(where: { $0.state == .generating || (!$0.outgoingImages.isEmpty && $0.stageAttempt > 0) }),
                       let capture = try PDDConversationIdentityRecovery.currentThreadCapture(canonicalUID: canonical,
                         after: answeredCursor(canonical), jobs: active, root: store.rootDirectory,
@@ -1364,15 +1453,6 @@ final class AutoReplyScheduler: ObservableObject {
                 // A different job may have attempted these same messages.
                 // A fresh recovery UUID must not bypass its uncertain send or
                 // durable commit-intent checkpoint. Reconciliation resolves it.
-                var potentiallySent = Set<String>()
-                let attempts = PDDTextDeliveryAttemptStore(root: store.rootDirectory)
-                for job in state.jobs where uids.contains(job.uid) {
-                    let checkpoint = try attempts.load(job.id)
-                    if job.sendWasInvoked || job.state == .sending || job.deliveryOutcome == .uncertain || checkpoint?.mayHaveSent == true {
-                        potentiallySent.formUnion(job.capture.batch?.customerMessageIDs ?? [])
-                        potentiallySent.formUnion(job.pendingSupplement?.batch?.customerMessageIDs ?? [])
-                    }
-                }
                 guard (capture.batch?.customerMessageIDs ?? []).isDisjoint(with: potentiallySent) else {
                     identityRecoveryRetryAt[canonical] = now().addingTimeInterval(15)
                     appendEvent(uid: canonical, kind: "identity-recovery-delivery-unconfirmed",
@@ -1396,7 +1476,8 @@ final class AutoReplyScheduler: ObservableObject {
                 }
                 for index in state.transferTasks.indices where
                     state.transferTasks[index].sourceJobID.map({ jobIDs.contains($0) }) == true
-                    && state.transferTasks[index].state == .pending {
+                    && state.transferTasks[index].state == .pending && state.transferTasks[index].submission == nil
+                    && state.transferTasks[index].hostedHandoffStartedAt == nil {
                     state.transferTasks[index].state = .failed
                 }
                 for index in state.videoHoldingNotices.indices where aliasUIDs.contains(state.videoHoldingNotices[index].uid) {
@@ -1446,6 +1527,9 @@ final class AutoReplyScheduler: ObservableObject {
             appendEvent(uid: escalation.uid, kind: "official-escalation-transfer-queued",
                 detail: "notice_id=\(escalation.noticeID); routing=rotation")
             changed = true
+        }
+        for discovery in discoveries where !discovery.freshVerifiedMessageIDs.isEmpty {
+            changed = reactivateParkedWork(discovery) || changed
         }
         for discovery in discoveries
         where discovery.hasUnreadEvidence || discovery.hasUncapturedCustomerMessages {
@@ -1503,6 +1587,57 @@ final class AutoReplyScheduler: ObservableObject {
             try persist()
         }
         try queueDiscoveryTimeoutIfEligible()
+    }
+
+    private func reactivateParkedWork(_ discovery: AutoReplyDiscovery) -> Bool {
+        let uid = discovery.uid
+        let evidence = discovery.freshVerifiedMessageIDs
+        guard !evidence.isEmpty else { return false }
+        var changed = false
+        for index in state.jobs.indices where state.jobs[index].uid == uid {
+            guard state.jobs[index].absenceParkedAt != nil || state.jobs[index].deliveryParkedAt != nil else { continue }
+            let reappeared = state.jobs[index].absenceParkedAt != nil
+            guard reappeared || !evidence.isSubset(of: state.jobs[index].deliveryRetryEvidenceIDs ?? []) else { continue }
+            state.jobs[index].absenceParkedAt = nil
+            state.jobs[index].customerMissingSince = nil
+            if state.jobs[index].deliveryParkedAt != nil {
+                state.jobs[index].deliveryRetryEvidenceIDs = (state.jobs[index].deliveryRetryEvidenceIDs ?? []).union(evidence)
+                state.jobs[index].deliveryParkedAt = nil
+                state.jobs[index].deliveryFailureStreak = 0
+            } else {
+                state.jobs[index].nextAttemptAt = nil
+            }
+            appendEvent(uid: uid, kind: "parked-reply-reactivated",
+                detail: "job=\(state.jobs[index].id); verified conversation observation")
+            changed = true
+        }
+        for index in state.pendingCaptureRequests.indices where state.pendingCaptureRequests[index].uid == uid
+            && state.pendingCaptureRequests[index].absenceParkedAt != nil {
+            state.pendingCaptureRequests[index].absenceParkedAt = nil
+            state.pendingCaptureRequests[index].customerMissingSince = nil
+            state.pendingCaptureRequests[index].failureCount = nil
+            state.pendingCaptureRequests[index].nextAttemptAt = nil
+            if state.pendingCaptureRequests[index].kind == .ordinary { ordinaryCaptureAuthorizations.insert(uid) }
+            changed = true
+        }
+        for index in state.transferTasks.indices where state.transferTasks[index].uid == uid
+            && state.transferTasks[index].state == .pending {
+            if state.transferTasks[index].absenceParkedAt != nil {
+                state.transferTasks[index].absenceParkedAt = nil
+                changed = true
+            }
+            guard state.transferTasks[index].submission != nil,
+                  state.transferTasks[index].verificationRequiredAt != nil,
+                  !evidence.isSubset(of: state.transferTasks[index].verificationEvidenceIDs ?? []) else { continue }
+            state.transferTasks[index].verificationEvidenceIDs = (state.transferTasks[index].verificationEvidenceIDs ?? []).union(evidence)
+            state.transferTasks[index].verificationRequiredAt = nil
+            state.transferTasks[index].verificationChecks = 0
+            state.transferTasks[index].nextAttemptAt = now()
+            appendEvent(uid: uid, kind: "transfer-verification-reactivated",
+                detail: "task=\(state.transferTasks[index].id); read-only confirmation")
+            changed = true
+        }
+        return changed
     }
 
     private func queueDiscoveryTimeoutIfEligible() throws {
@@ -1587,6 +1722,7 @@ final class AutoReplyScheduler: ObservableObject {
     private func reconcileDelivery(at index: Int) async throws {
         let job = state.jobs[index]
         guard let reply = job.reply, let batch = job.capture.batch else { return }
+        lastDeliveryReconciliationAt = now()
         state.jobs[index].nextAttemptAt = now().addingTimeInterval(60)
         try persist(sendCritical: true)
         do {
@@ -1650,13 +1786,26 @@ final class AutoReplyScheduler: ObservableObject {
         guard deliveryEnabled, !realDeliveryPausedForPersistence else { return nil }
         return state.jobs.indices
             .filter { state.jobs[$0].state == .ready }
+            .filter { state.jobs[$0].absenceParkedAt == nil && state.jobs[$0].deliveryParkedAt == nil }
             .filter { !identityRecoveryBlockedUIDs.contains(state.jobs[$0].uid) }
             .filter { !PDDConversationIdentityStore.isSharedVisitorUID(state.jobs[$0].uid) }
             .filter { state.jobs[$0].customerMissingSince.map { now().timeIntervalSince($0) < 600 } ?? true }
             .filter { state.jobs[$0].nextAttemptAt.map { $0 <= now() } ?? true }
             .filter { state.jobs[$0].deliveryNotBefore.map { $0 <= now() } ?? true }
             .filter { isHeadOfLine($0) }
-            .min { state.jobs[$0].sequence < state.jobs[$1].sequence }
+            .min { lhs, rhs in
+                let left = state.jobs[lhs]
+                let right = state.jobs[rhs]
+                let leftFresh = left.stageAttempt == 0
+                let rightFresh = right.stageAttempt == 0
+                if leftFresh != rightFresh { return leftFresh }
+                if !leftFresh {
+                    let leftDue = left.nextAttemptAt ?? .distantPast
+                    let rightDue = right.nextAttemptAt ?? .distantPast
+                    if leftDue != rightDue { return leftDue < rightDue }
+                }
+                return left.sequence < right.sequence
+            }
     }
 
     private func customerIsVisible(_ uid: String, in visible: [PDDConversationLocator]) -> Bool? {
@@ -1692,12 +1841,14 @@ final class AutoReplyScheduler: ObservableObject {
             if let missingSince {
                 if previous.isEmpty {
                     appendEvent(uid: uid, kind: "\(kind)-customer-absent",
-                        detail: "Customer absent from conversation list; omit after 600s")
+                        detail: "Customer absent from conversation list; park after 600s")
                 }
                 if now().timeIntervalSince(missingSince) >= 600 {
-                    try await omitAbsentCustomerWork(uid: uid, at: now())
-                    changed = true
-                    continue
+                    if jobIndexes.contains(where: { state.jobs[$0].absenceParkedAt == nil })
+                        || requestIndexes.contains(where: { state.pendingCaptureRequests[$0].absenceParkedAt == nil }) {
+                        parkAbsentCustomerWork(uid: uid, at: now())
+                        changed = true
+                    }
                 }
             } else if !previous.isEmpty {
                 let suffix = present == true ? "visible" : "presence-uncertain"
@@ -1716,78 +1867,35 @@ final class AutoReplyScheduler: ObservableObject {
         if changed { syncJobs(); try persist() }
     }
 
-    private func omitAbsentCustomerWork(uid: String, at date: Date) async throws {
-        let jobIDs = Set(state.jobs.filter {
-            $0.uid == uid && [.queued, .generating, .ready].contains($0.state)
-        }.map(\.id))
-        var closed = Set(state.jobs.filter { jobIDs.contains($0.id) }.flatMap {
-            ($0.capture.batch?.events.map(\.messageID) ?? [])
-                + ($0.pendingSupplement?.batch?.events.map(\.messageID) ?? [])
-        })
-        closed.formUnion(state.pendingVideoBatches.filter { $0.uid == uid }.flatMap {
-            $0.capture.batch?.events.map(\.messageID) ?? []
-        })
-        let pendingCaptures = state.pendingCaptureRequests.filter { $0.uid == uid }
-        let verifiedIDs = pendingCaptures.reduce(into: Set<String>()) { ids, request in
-            ids.formUnion(request.verifiedMessageIDs ?? [])
-            ids.formUnion(request.stagedCapture?.batch?.events.map(\.messageID) ?? [])
-        }
-        if !pendingCaptures.isEmpty {
-            closed.formUnion(verifiedIDs.subtracting(verifiedSubmissionPrefix(uid: uid)))
-            closed.formUnion(try CustomerMessageReceipts(root: store.rootDirectory).awaitingSubmission()[uid] ?? [])
-        }
-        for receipt in state.provisionalReceiptsByUID[uid] ?? [] where closed.contains(receipt.provisionalMessageID) {
-            if let actual = receipt.absorbedAXMessageID { closed.insert(actual) }
-        }
-        try await CustomerTransferPolicyStore.shared.omitMessages(root: store.rootDirectory, uid: uid, messageIDs: closed)
-        if !pendingCaptures.isEmpty {
-            try driver.acknowledgeOmittedDiscovery(uid: uid, messageIDs: verifiedIDs.union(closed))
-            appendEvent(uid: uid, kind: "capture-omitted-customer-absent",
-                detail: "requests=\(pendingCaptures.count) message_ids=\(closed.sorted().joined(separator: ","))")
-        }
-        for index in state.jobs.indices where jobIDs.contains(state.jobs[index].id) {
+    private func parkAbsentCustomerWork(uid: String, at date: Date) {
+        for index in state.jobs.indices where state.jobs[index].uid == uid
+            && [.queued, .generating, .ready].contains(state.jobs[index].state)
+            && state.jobs[index].absenceParkedAt == nil {
             let id = state.jobs[index].id
             generationAttempts[id] = nil
             liveGenerationJobIDs.remove(id)
             generationTasks.removeValue(forKey: id)?.cancel()
-            state.jobs[index].state = .completed
-            state.jobs[index].deliveryOutcome = .notSent
-            state.jobs[index].omittedAt = date
-            state.jobs[index].lastError = "客户在会话列表中连续不可见超过10分钟，已省略旧回复"
-            state.jobs[index].nextAttemptAt = nil
-            state.jobs[index].durableAttemptOperationID = nil
-            state.jobs[index].sendWasInvoked = false
-            state.jobs[index].pendingSupplement = nil
-            state.jobs[index].supplementCapturePending = false
-            appendEvent(uid: uid, kind: "reply-omitted-customer-absent", detail: "job=\(id) absent_seconds=\(Int(date.timeIntervalSince(state.jobs[index].customerMissingSince ?? date))) sent=false")
+            if state.jobs[index].state == .generating { state.jobs[index].state = .queued }
+            state.jobs[index].absenceParkedAt = date
+            appendEvent(uid: uid, kind: "reply-parked-customer-absent",
+                detail: "job=\(id); captured work retained until verified reappearance")
         }
-        for index in state.transferTasks.indices where state.transferTasks[index].uid == uid && state.transferTasks[index].state == .pending {
-            guard state.transferTasks[index].submission == nil,
-                  state.transferTasks[index].officialEscalation == nil,
-                  state.transferTasks[index].discoveryTimeout == nil else { continue }
-            state.transferTasks[index].state = .failed
+        for index in state.pendingCaptureRequests.indices where state.pendingCaptureRequests[index].uid == uid
+            && state.pendingCaptureRequests[index].absenceParkedAt == nil {
+            state.pendingCaptureRequests[index].absenceParkedAt = date
+            appendEvent(uid: uid, kind: "capture-parked-customer-absent",
+                detail: "request=\(state.pendingCaptureRequests[index].id); captured work retained")
         }
-        state.pendingCaptureRequests.removeAll { $0.uid == uid }
-        ordinaryCaptureAuthorizations.remove(uid)
-        state.pendingVideoBatches.removeAll { $0.uid == uid }
-        state.deferredVideoTransferEvents.removeAll { $0.uid == uid }
-        if latestVideoStatus?.uid == uid { latestVideoStatus = nil }
-        do {
-            try CodexSessionRegistry(rootDirectory: store.rootDirectory).invalidate(uid: uid)
-        } catch {
-            appendEvent(uid: uid, kind: "omitted-reply-session-reset-failed", detail: error.localizedDescription)
-        }
-        syncJobs()
-        try persist()
-        for job in state.jobs where jobIDs.contains(job.id) && job.reply != nil {
-            try transactionalStore.archiveTerminal(job)
+        for index in state.transferTasks.indices where state.transferTasks[index].uid == uid
+            && state.transferTasks[index].state == .pending && state.transferTasks[index].submission == nil {
+            state.transferTasks[index].absenceParkedAt = date
         }
     }
 
     private func nextPendingTransferTaskIndex(discoveryOnly: Bool = false) -> Int? {
         guard deliveryEnabled, !realDeliveryPausedForPersistence else { return nil }
         return state.transferTasks.indices
-            .filter { state.transferTasks[$0].state == .pending }
+            .filter { state.transferTasks[$0].state == .pending && state.transferTasks[$0].absenceParkedAt == nil }
             .filter { state.transferTasks[$0].hostedHandoffStartedAt == nil }
             .filter { state.transferTasks[$0].verificationRequiredAt == nil }
             .filter { state.transferTasks[$0].nextAttemptAt.map { $0 <= now() } ?? true }
@@ -2293,14 +2401,16 @@ final class AutoReplyScheduler: ObservableObject {
     }
 
     private func coalesceQueuedVideoReplies() {
-        let videoIDs = state.jobs.filter { $0.state == .queued && !$0.capture.videoAttachments.isEmpty }.map(\.id)
+        let videoIDs = state.jobs.filter { $0.state == .queued && $0.absenceParkedAt == nil && !$0.capture.videoAttachments.isEmpty }.map(\.id)
         for videoID in videoIDs {
-            guard let video = state.jobs.first(where: { $0.id == videoID && $0.state == .queued }) else { continue }
+            guard let video = state.jobs.first(where: { $0.id == videoID && $0.state == .queued }),
+                  (try? PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory).load(video.id)) == nil else { continue }
             let ids = Set(video.capture.videoAttachments.map(\.messageID))
             let candidates = state.jobs.filter { job in
                 guard job.uid == video.uid, job.state == .queued, job.capture.batch?.incomingHandoffKey == nil,
                       job.retries == 0, job.pendingSupplement == nil, !job.supplementCapturePending,
-                      job.customerMissingSince == nil else { return false }
+                      job.customerMissingSince == nil, job.absenceParkedAt == nil,
+                      (try? PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory).load(job.id)) == nil else { return false }
                 if job.id == video.id { return true }
                 guard job.capture.batch?.events.allSatisfy({ $0.kind == .text }) == true else { return false }
                 let historyIDs = job.capture.fullHistory.map(\.id)
@@ -2321,6 +2431,70 @@ final class AutoReplyScheduler: ObservableObject {
         }
     }
 
+    /// A verified supplement may have rediscovered a video that already has
+    /// prepared evidence in the next queued job. Finish that capture before
+    /// freezing the next hosted request, including the newer text.
+    private func preparedVideoFollowup(
+        for request: AutoReplyCaptureRequest, capture: AutoReplyCapture
+    ) -> (index: Int, capture: AutoReplyCapture)? {
+        guard request.kind == .supplement, request.replyTargetsVerified == true,
+              request.isDue(at: now()), capture.uid == request.uid,
+              let sourceIndex = supplementSourceIndex(for: request),
+              state.jobs[sourceIndex].uid == request.uid,
+              state.jobs[sourceIndex].pendingSupplement == nil,
+              let incoming = capture.batch, incoming.incomingHandoffKey == nil,
+              incoming.events.allSatisfy({ $0.kind == .video || $0.kind == .text }),
+              let timeline = try? AutoReplyTimeline.make(messages: capture.fullHistory),
+              timeline.cursor == capture.customerCursor else { return nil }
+        let videoIDs = Set(incoming.events.filter { $0.kind == .video }.map(\.messageID))
+        guard !videoIDs.isEmpty,
+              incoming.customerMessageIDs.isDisjoint(with: manuallyDeletedMessageIDs(uid: request.uid))
+        else { return nil }
+
+        let source = state.jobs[sourceIndex]
+        let covered = coveredMessageIDs(uid: request.uid)
+        let receipts = CustomerMessageReceipts(root: store.rootDirectory)
+        let outbox = PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory)
+        var matches: [(Int, AutoReplyCapture)] = []
+        for index in state.jobs.indices {
+            let job = state.jobs[index]
+            guard job.uid == request.uid, job.sequence > source.sequence, job.state == .queued,
+                  job.reply == nil, !job.sendWasInvoked, job.retries == 0, job.stageAttempt == 0,
+                  job.hostedGeneration == nil, job.durableAttemptOperationID == nil,
+                  job.pendingSupplement == nil, !job.supplementCapturePending,
+                  job.absenceParkedAt == nil, job.customerMissingSince == nil,
+                  let batch = job.capture.batch, batch.incomingHandoffKey == nil,
+                  batch.customerMessageIDs.isSubset(of: incoming.customerMessageIDs),
+                  timeline.validatesPrefix(job.capture.customerCursor) else { continue }
+
+            let prepared = Set(job.capture.videoAttachments.map(\.messageID))
+            let newerIDs = incoming.customerMessageIDs.subtracting(batch.customerMessageIDs)
+            let laterIDs = Set(timeline.events.dropFirst(job.capture.customerCursor.count).map(\.messageID))
+            guard videoIDs.isSubset(of: batch.customerMessageIDs.intersection(prepared)),
+                  Set(request.remainingMediaMessageIDs ?? []).isSubset(of: prepared),
+                  !newerIDs.isEmpty, newerIDs.isSubset(of: laterIDs), newerIDs.isDisjoint(with: covered),
+                  incoming.events.filter({ newerIDs.contains($0.messageID) }).allSatisfy({ $0.kind == .text }),
+                  batch.events.allSatisfy({ incoming.events.contains($0) }) else { continue }
+            do {
+                guard try outbox.load(job.id) == nil else { continue }
+                let recorded = try receipts.receipts(uid: request.uid)
+                guard incoming.customerMessageIDs.allSatisfy({ id in
+                    let receipt = recorded[id]
+                    return receipt?.submittedAt == nil && receipt?.replySentAt == nil && receipt?.closedAt == nil
+                }) else { continue }
+            } catch {
+                continue // Leave unverifiable work to the existing capture/recovery path.
+            }
+            guard var joined = PDDVideoReplyBatch.joining([job.capture, capture]) else { continue }
+            joined.pendingVideoMessageIDs.removeAll { prepared.contains($0) }
+            guard joined.pendingVideoMessageIDs.isEmpty else { continue }
+            joined.knowledgeEvidence = capture.knowledgeEvidence ?? job.capture.knowledgeEvidence
+            matches.append((index, joined))
+        }
+        guard matches.count == 1 else { return nil }
+        return matches[0]
+    }
+
     @discardableResult
     private func launchQueuedGenerations() -> Bool {
         let promoted = promoteCapturedFollowups()
@@ -2334,8 +2508,14 @@ final class AutoReplyScheduler: ObservableObject {
             archiveSupersededDrafts()
         }
         coalesceQueuedVideoReplies()
+        let awaitingVideoFollowup = Set(state.pendingCaptureRequests.compactMap { request -> Int? in
+            guard let staged = request.stagedCapture else { return nil }
+            return preparedVideoFollowup(for: request, capture: staged)?.index
+        })
         let queued = state.jobs.indices.filter { index in
             state.jobs[index].state == .queued
+                && !awaitingVideoFollowup.contains(index)
+                && state.jobs[index].absenceParkedAt == nil
                 && !identityRecoveryBlockedUIDs.contains(state.jobs[index].uid)
                 && !PDDConversationIdentityStore.isSharedVisitorUID(state.jobs[index].uid)
                 && !generationWaitsForVideo(state.jobs[index])
@@ -2459,6 +2639,7 @@ final class AutoReplyScheduler: ObservableObject {
         switch result {
         case .success(let generated):
             state.jobs[index].reply = generated.reply
+            state.jobs[index].hostedRecoveryChecks = nil
             if state.jobs[index].lastError == PinduoduoV2ClientError.recoveryPending.errorDescription {
                 state.jobs[index].lastError = nil
                 state.jobs[index].nextAttemptAt = nil
@@ -2478,13 +2659,11 @@ final class AutoReplyScheduler: ObservableObject {
             enqueueTransferTaskIfNeeded(at: index)
             concurrencyPolicy.recordSuccess(now: now())
         case .failure(let error as PinduoduoV2ClientError) where error == .recoveryPending:
-            let message = PinduoduoV2ClientError.recoveryPending.errorDescription
-            if state.jobs[index].lastError != message {
-                appendEvent(uid: state.jobs[index].uid, kind: "hosted-recovery-wait", detail: "job=\(jobID); recheck original job in 30 seconds")
-            }
-            state.jobs[index].state = .queued
-            state.jobs[index].lastError = message
-            state.jobs[index].nextAttemptAt = now().addingTimeInterval(30)
+            scheduleHostedRecovery(at: index)
+        case .failure(let error as OperationTimeout) where error.stage == "generation"
+            && generator is PinduoduoV2ReplyGenerator
+            && ((try? PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory).load(jobID)) != nil):
+            scheduleHostedRecovery(at: index)
         case .failure(let error):
             state.jobs[index].retries += 1
             state.jobs[index].lastError = retryPolicy.boundedDescription(error)
@@ -2574,6 +2753,18 @@ final class AutoReplyScheduler: ObservableObject {
                 sendCritical: state.jobs[index].state == .ready
             )
         }
+    }
+
+    private func scheduleHostedRecovery(at index: Int) {
+        let checks = (state.jobs[index].hostedRecoveryChecks ?? 0) + 1
+        let delays: [TimeInterval] = [30, 60, 120, 300]
+        let delay = delays[min(checks - 1, delays.count - 1)]
+        state.jobs[index].hostedRecoveryChecks = checks
+        state.jobs[index].state = .queued
+        state.jobs[index].lastError = PinduoduoV2ClientError.recoveryPending.errorDescription
+        state.jobs[index].nextAttemptAt = now().addingTimeInterval(delay)
+        appendEvent(uid: state.jobs[index].uid, kind: "hosted-recovery-scheduled",
+            detail: "job=\(state.jobs[index].id); checks=\(checks); retry_in=\(Int(delay))s; preserve frozen request")
     }
 
     private func prepareCodexFailureTransfer(
@@ -2823,6 +3014,14 @@ final class AutoReplyScheduler: ObservableObject {
     ) async throws {
         // Keep the durable request in state while transfer events or Stop can checkpoint it.
         state.pendingCaptureRequests.append(request)
+        if let followup = preparedVideoFollowup(for: request, capture: capture) {
+            var enriched = capture
+            let targets = capture.batch?.customerMessageIDs ?? []
+            enriched.videoAttachments = followup.capture.videoAttachments.filter { targets.contains($0.messageID) }
+            enriched.pendingVideoMessageIDs = []
+            try await finishCapture(enriched, request: request, startingCursor: startingCursor)
+            return
+        }
         guard let messageID = request.remainingMediaMessageIDs?.first else {
             try await finishCapture(capture, request: request, startingCursor: startingCursor)
             return
@@ -2951,6 +3150,25 @@ final class AutoReplyScheduler: ObservableObject {
                 return
             }
             if capture.batch != nil {
+                if let followup = preparedVideoFollowup(for: request, capture: capture) {
+                    let previousJob = state.jobs[followup.index]
+                    let sourceWasPending = state.jobs[index].supplementCapturePending
+                    updateQueuedCapture(at: followup.index, capture: followup.capture)
+                    state.jobs[index].supplementCapturePending = false
+                    latestCapture = followup.capture
+                    syncJobs()
+                    do {
+                        try persistFinishedCapture(request, sendCritical: true)
+                    } catch {
+                        state.jobs[followup.index] = previousJob
+                        state.jobs[index].supplementCapturePending = sourceWasPending
+                        syncJobs()
+                        throw error
+                    }
+                    appendEvent(uid: uid, kind: "video-text-batch-joined",
+                        detail: "job=\(previousJob.id); reused prepared video; message_ids=\(followup.capture.batch?.events.map(\.messageID).joined(separator: ",") ?? "")")
+                    return
+                }
                 if try reconcileInflightSupplementWithPromotedRevision(capture, from: index) {
                     state.jobs[index].supplementCapturePending = false
                     syncJobs()
@@ -3058,10 +3276,10 @@ final class AutoReplyScheduler: ObservableObject {
         try persistFinishedCapture(request)
     }
 
-    private func persistFinishedCapture(_ request: AutoReplyCaptureRequest) throws {
+    private func persistFinishedCapture(_ request: AutoReplyCaptureRequest, sendCritical: Bool = false) throws {
         let checkpoint = state.pendingCaptureRequests.first { $0.id == request.id && $0.stagedCapture != nil }
         if let checkpoint { state.pendingCaptureRequests.removeAll { $0.id == checkpoint.id } }
-        do { try persist() }
+        do { try persist(sendCritical: sendCritical) }
         catch {
             if let checkpoint { state.pendingCaptureRequests.append(checkpoint) }
             throw error
@@ -3212,9 +3430,10 @@ final class AutoReplyScheduler: ObservableObject {
     ) {
         if kind == .ordinary, !ordinaryCaptureAuthorizations.contains(uid) { return }
         let cursor = baseCursor ?? answeredCursor(uid)
-        let duplicate = state.pendingCaptureRequests.contains {
-            $0.uid == uid && $0.kind == kind && $0.baseCursor == cursor
-                && $0.sourceJobID == sourceJobID
+        let duplicate = state.pendingCaptureRequests.contains { request in
+            guard request.uid == uid, request.kind == kind else { return false }
+            if kind == .tail && request.stagedCapture == nil { return true }
+            return request.baseCursor == cursor && request.sourceJobID == sourceJobID
         }
         guard !duplicate else { return }
         if kind == .ordinary && hasActiveJob(uid: uid) { return }
@@ -3285,23 +3504,20 @@ final class AutoReplyScheduler: ObservableObject {
 
     private func handleTaskUIFailure(at index: Int, reason: String) {
         state.jobs[index].stageAttempt += 1
+        let failures = (state.jobs[index].deliveryFailureStreak ?? (state.jobs[index].stageAttempt - 1)) + 1
+        state.jobs[index].deliveryFailureStreak = failures
         state.jobs[index].deliveryOutcome = .notSent
         state.jobs[index].lastError = reason
-        switch TaskFailurePolicy.uiDecision(
-            previousFailures: state.jobs[index].stageAttempt - 1
-        ) {
-        case .requeueAtTail:
-            state.jobs[index].state = .ready
-            state.jobs[index].nextAttemptAt = now().addingTimeInterval(
-                TaskFailurePolicy.firstRetryDelay
-            )
-        case .parkRevision:
-            // Keep a known-unsent reply retryable without holding the UI or
-            // blocking other customers. A temporary AX failure must not consume it.
-            state.jobs[index].state = .ready
-            state.jobs[index].nextAttemptAt = now().addingTimeInterval(15)
+        state.jobs[index].state = .ready
+        let delay = TaskFailurePolicy.retryDelay(forFailureCount: failures)
+        state.jobs[index].nextAttemptAt = now().addingTimeInterval(delay)
+        if TaskFailurePolicy.uiDecision(previousFailures: failures - 1) == .parkRevision {
+            state.jobs[index].deliveryParkedAt = now()
+            appendEvent(uid: state.jobs[index].uid, kind: "reply-delivery-parked",
+                detail: "job=\(state.jobs[index].id); failures=\(failures); awaiting verified conversation evidence")
+        } else {
             appendEvent(uid: state.jobs[index].uid, kind: "reply-not-sent-retry-scheduled",
-                detail: "attempt=\(state.jobs[index].stageAttempt) retry_in=15s \(reason)")
+                detail: "attempt=\(state.jobs[index].stageAttempt) retry_in=\(Int(delay))s \(reason)")
         }
     }
 
@@ -3643,6 +3859,7 @@ final class AutoReplyScheduler: ObservableObject {
                 }
             )
             if state.jobs[index].state == .queued, deltaCapture.pendingVideoMessageIDs.isEmpty,
+               (try? PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory).load(state.jobs[index].id)) == nil,
                let joined = PDDVideoReplyBatch.joining([state.jobs[index].capture, deltaCapture]) {
                 updateQueuedCapture(at: index, capture: joined)
             } else {
@@ -3681,8 +3898,10 @@ final class AutoReplyScheduler: ObservableObject {
         for id in state.jobs.map(\.id) {
             guard let index = state.jobs.firstIndex(where: { $0.id == id }),
                   [.queued, .generating, .ready, .sending].contains(state.jobs[index].state),
+                  state.jobs[index].absenceParkedAt == nil,
                   let pending = state.jobs[index].pendingSupplement, pending.batch != nil else { continue }
             if state.jobs[index].state == .queued, pending.pendingVideoMessageIDs.isEmpty,
+               (try? PinduoduoV2GenerationOutboxStore(rootDirectory: store.rootDirectory).load(state.jobs[index].id)) == nil,
                let joined = PDDVideoReplyBatch.joining([state.jobs[index].capture, pending]) {
                 updateQueuedCapture(at: index, capture: joined)
                 state.jobs[index].pendingSupplement = nil

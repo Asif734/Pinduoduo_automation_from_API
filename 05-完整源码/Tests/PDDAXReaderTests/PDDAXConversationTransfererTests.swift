@@ -531,6 +531,28 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         XCTAssertEqual(newResult, .confirmed(agentLabel: "客服乙"))
     }
 
+    func testReplyHandoffReadOnlyReconciliationUsesRecentNativeNoticeWhenTailIsNoLongerRendered() async throws {
+        let submittedAt = Date(timeIntervalSince1970: 1_795_000_000)
+        let attempt = PDDReplyThenTransferAttempt(recipient: "客服乙", recipientIndex: 1,
+            priorNotices: [:], submittedAt: submittedAt, baselineTailMessageID: "middlePanel_list_1794999990000")
+        let backend = TransferBackendStub(tree: handoffTree())
+        let transferer = PDDAXConversationTransferer(backend: backend, opener: TransferOpenerStub(tree: backend.tree),
+            clicker: TransferClickerSpy(), sleep: { _ in })
+        let lease = UIOperationLeaseRegistry().acquire(uid: handoffUID)
+
+        for id in ["middlePanel_list_1794999999000", "middlePanel_list_1795000061000", "stale-notice"] {
+            backend.tree = handoffTree(notices: [handoffNotice(id: id)])
+            let result = try await transferer.verifyReplyThenHandoff(uid: handoffUID,
+                expectedCustomerMessageIDs: [handoffTarget], attempt: attempt, lease: lease)
+            guard case .ambiguous = result else { return XCTFail("Unbound transfer receipt cannot confirm the attempt") }
+        }
+        backend.tree = handoffTree(notices: [handoffNotice(id: "middlePanel_list_1795000001000")])
+        let result = try await transferer.verifyReplyThenHandoff(uid: handoffUID,
+            expectedCustomerMessageIDs: [handoffTarget], attempt: attempt, lease: lease)
+        XCTAssertEqual(result, .confirmed(agentLabel: "客服乙"))
+        XCTAssertTrue(backend.pressedIDs.isEmpty)
+    }
+
     func testOpeningFailureIsBoundedAndSavesAXEvidenceWithoutSelectingRecipient() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -584,6 +606,11 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         let backend = TransferBackendStub(tree: dialog)
         let opener = TransferOpenerStub(tree: chatTree())
         let clicker = TransferClickerSpy(backend: backend) {
+            if $0 == 1 {
+                backend.tree = .init(rootSnapshot: .init(role: "AXWindow", children: [
+                    .init(role: "AXAlert", attributes: [("AXValue", "转移给客服甲失败")])
+                ]), nodes: dialog.nodes)
+            }
             if $0 == 2 { backend.tree = self.transferredTree(recipient: "客服乙") }
         }
         let transferer = PDDAXConversationTransferer(
@@ -684,7 +711,7 @@ final class PDDAXConversationTransfererTests: XCTestCase {
         ])
     }
 
-    func testReportsFailureAfterEveryEligibleAccountWasTried() async throws {
+    func testUnconfirmedLegacyTransferDoesNotTryAnotherAccount() async throws {
         let dialog = transferDialogTree()
         let backend = TransferBackendStub(tree: dialog)
         let clicker = TransferClickerSpy(backend: backend)
@@ -698,8 +725,8 @@ final class PDDAXConversationTransfererTests: XCTestCase {
             uid: "PDD-customer", lease: lease
         )
 
-        XCTAssertEqual(result, .failed("已尝试全部可转移客服，均未确认转移成功"))
-        XCTAssertEqual(clicker.noReasonAnchors.count, 2)
+        XCTAssertEqual(result, .failed("尚未确认选定客服接收转移；停止进一步转移"))
+        XCTAssertEqual(clicker.noReasonAnchors.count, 1)
     }
 
     func testOnlyMainAccountAvailableSkipsTransfer() async throws {

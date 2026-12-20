@@ -80,6 +80,26 @@ final class PDDTransferMenuControlsTests: XCTestCase {
         XCTAssertEqual(reader.calls, 1)
     }
 
+    func testTransientRecipientReadFailureReacquiresFreshControlsBeforeSubmission() async throws {
+        let reason = node(10, label: "无原因直接转移", frame: .init(x: 850, y: 600, width: 140, height: 20))
+        let backend = MenuBackend(nodes: dialog + [reason])
+        backend.onPress = { _ in
+            backend.nodes = self.dialog + [self.node(51, label: "发送", frame: .init(x: 1040, y: 600, width: 35, height: 20))]
+        }
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: MenuClicker(),
+            reader: MenuReader(), sleep: { _ in })
+        var reads = 0
+        var commits = 0
+        try await submitter.submit(uid: "customer", lease: lease(), recipientAnchor: { _ in
+            reads += 1
+            if reads == 1 || reads == 3 { throw PDDTransferPrecommitError(detail: "Recipient temporarily absent") }
+            return self.anchor
+        }, beforeSubmitting: { _ in commits += 1 })
+        XCTAssertEqual(backend.pressed.map(\.rawValue), [10, 51])
+        XCTAssertEqual(commits, 2)
+        XCTAssertEqual(reads, 4)
+    }
+
     func testLiveCombinedAXRowUsesOnlyItsOCRSendEvenWhenOtherReasonsAreNotRecognized() async throws {
         let backend = MenuBackend(nodes: dialog + combinedMenu())
         let reader = MenuReader()

@@ -69,6 +69,12 @@ struct PDDConversationIdentityStore {
     func anchors(uid: String) throws -> Set<String> {
         let state = try load(); return state.owners[try canonical(uid, in: state)]?.messageIDs ?? []
     }
+    func unownedMessageIDs(in ids: Set<String>) throws -> Set<String> {
+        let state = try load()
+        return state.owners.values.reduce(ids) { remaining, entry in
+            remaining.subtracting(entry.messageIDs)
+        }
+    }
     func remember(uid: String, messageIDs: Set<String>, stableID: String?, boundary: String?, provisional: Bool = false, at date: Date = Date()) throws {
         guard !messageIDs.isEmpty || stableID != nil || boundary != nil else { return }
         guard PerUserAXStore.validUID(uid), !Self.isSharedVisitorUID(uid) else { throw IdentityError.conflictingEvidence }
@@ -111,18 +117,33 @@ struct PDDConversationIdentityStore {
         }
         let nonProvisional = owners.filter { !provisional($0) }
         let established = nonProvisional.count <= 1 ? nonProvisional : nonProvisional.filter { !namedSingleton($0) }
-        guard established.count <= 1 else { throw IdentityError.conflictingEvidence }
+        let independentlyProvenOwners = owners.filter { uid in
+            guard let entry = state.owners[uid] else { return false }
+            return stableID.map { entry.stableIDs.contains($0) } == true
+                || boundary.map { entry.incomingBoundaries.contains($0) } == true
+        }
+        guard independentlyProvenOwners.count <= 1 else { throw IdentityError.conflictingEvidence }
         // Two unrelated one-message named records do not establish which
         // customer owns the chat. Preserve the conflict instead of guessing.
-        guard !established.isEmpty || nonProvisional.isEmpty else { throw IdentityError.conflictingEvidence }
-        let canonicalUID = established.first ?? owners.sorted {
+        guard !independentlyProvenOwners.isEmpty
+                || (established.count <= 1 && (!established.isEmpty || nonProvisional.isEmpty))
+        else { throw IdentityError.conflictingEvidence }
+        let canonicalUID = independentlyProvenOwners.first ?? established.first ?? owners.sorted {
             if let left = state.owners[$0]?.createdAt, let right = state.owners[$1]?.createdAt, left != right { return left < right }
             let left = state.owners[$0]?.messageIDs.count ?? 0
             let right = state.owners[$1]?.messageIDs.count ?? 0
             return left == right ? $0 < $1 : left > right
         }[0]
         let aliases = Set(owners).subtracting([canonicalUID])
-        guard aliases.allSatisfy({ (provisional($0) || namedSingleton($0)) && state.owners[$0]!.messageIDs.isSubset(of: messageIDs) }) else {
+        guard aliases.allSatisfy({ uid in
+            guard let entry = state.owners[uid], entry.stableIDs.isEmpty, entry.incomingBoundaries.isEmpty,
+                  entry.messageIDs.isSubset(of: messageIDs) else { return false }
+            // When a stable platform ID or handoff boundary independently
+            // proves the canonical thread, an otherwise unanchored named
+            // record can be absorbed only if its entire history is visible.
+            return provisional(uid) || namedSingleton(uid)
+                || (!independentlyProvenOwners.isEmpty && uid.hasPrefix("PDD-NAME-"))
+        }) else {
             throw IdentityError.conflictingEvidence
         }
         var combined = state.owners[canonicalUID]!

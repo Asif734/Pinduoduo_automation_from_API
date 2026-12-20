@@ -414,6 +414,38 @@ final class PDDAXReplySenderTests: XCTestCase {
         XCTAssertEqual(backend.pressSendCount, 0)
     }
 
+    func testReconciliationConfirmsNewlyObservedHistoryWhenTargetHasScrolledAway() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let at = Date(timeIntervalSince1970: 1_794_977_512)
+        let targetID = "middlePanel_list_1794977510000"
+        let sentID = "middlePanel_list_1794977512321"
+        let history = PerUserChatStore(rootDirectory: root)
+        _ = try history.mergeAXFirst(uid: uid, messages: [
+            PDDChatMessage(id: targetID, sender: .customer, content: "question", displayTime: nil,
+                kind: .text, capturedAt: at.addingTimeInterval(-2))
+        ])
+        let service = AXNodeSnapshot(role: "AXGroup", attributes: [
+            ("AXDOMClassList", "[onemsg]"), ("AXDOMIdentifier", sentID)], children: [
+                .init(role: "AXGroup", attributes: [("AXDOMClassList", "[cs-item]")], children: [
+                    .init(role: "AXGroup", attributes: [("AXDOMClassList", "[msg-content-box]"), ("AXValue", reply)])])])
+        let backend = ReplyFakeBackend(trees: [controlOnlyTree(uid: uid, messages: [service])])
+        let sender = PDDAXReplySender(backend: backend, opener: ReplyFakeOpener(backend: backend), logRoot: root,
+            observeSnapshot: { uid, snapshot, _ in
+                _ = try history.mergeAXFirst(uid: uid, messages: PDDChatParser.parse(root: snapshot).messages)
+            })
+        let id = UUID(), store = PDDTextDeliveryAttemptStore(root: root)
+        try store.save(.init(uid: uid, replySHA256: PDDTextDeliveryAttempt.hash(reply),
+            stage: .commitIntent, updatedAt: at), id: id)
+
+        let result = try await sender.reconcileTextDelivery(uid: uid, text: reply, deliveryID: id,
+            expectedCustomerMessageIDs: [targetID])
+        XCTAssertEqual(result, .sent(serviceMessageID: sentID))
+        XCTAssertEqual(try store.load(id)?.confirmedMessageID, sentID)
+        XCTAssertEqual(backend.pressSendCount, 0)
+        XCTAssertTrue(backend.setValues.isEmpty)
+    }
+
     func testMultipleNewIdenticalRepliesRemainUncertainWithoutResend() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

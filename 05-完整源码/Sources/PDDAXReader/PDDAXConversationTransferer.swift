@@ -396,24 +396,33 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
 
     private func replyHandoffResult(uid: String, attempt: PDDReplyThenTransferAttempt, in tree: PDDAXSemanticTree,
                                     allowRejection: Bool) -> PDDReplyThenTransferResult? {
-        if let history = transferHistory(in: tree.rootSnapshot), let tailID = attempt.baselineTailMessageID,
-           let tail = history.children.firstIndex(where: { $0.attribute(named: "AXDOMIdentifier") == tailID }) {
-            let afterTail = history.children.dropFirst(tail + 1).flatMap { PDDAXIncomingTransfer.transferNotices(in: $0) }
+        if let history = transferHistory(in: tree.rootSnapshot) {
             let notices = noticeCounts(in: history)
-            if let notice = afterTail.last, notice.recipient == attempt.recipient, isNewNotice(notice, in: notices, after: attempt.priorNotices) {
+            let tail = attempt.baselineTailMessageID.flatMap { tailID in
+                history.children.firstIndex { $0.attribute(named: "AXDOMIdentifier") == tailID }
+            }
+            let notice: PDDAXIncomingTransfer.TransferNotice?
+            if let tail {
+                notice = history.children.dropFirst(tail + 1).flatMap { PDDAXIncomingTransfer.transferNotices(in: $0) }.last
+            } else {
+                // The original baseline may be outside the rendered history when
+                // the verified conversation reappears. Only a stable native notice
+                // from the immediate submission window can substitute for that tail.
+                notice = PDDAXIncomingTransfer.transferNotices(in: history).last.flatMap { candidate in
+                    guard candidate.hasStableID,
+                          let milliseconds = PDDChatParser.nativeMessageMilliseconds(candidate.marker) else { return nil }
+                    if let baseline = attempt.baselineTailMessageID {
+                        guard let baselineMillis = PDDChatParser.nativeMessageMilliseconds(baseline),
+                              milliseconds > baselineMillis else { return nil }
+                    } else if attempt.allowsTimestampConfirmation != true { return nil }
+                    let delta = Double(milliseconds) / 1_000 - attempt.submittedAt.timeIntervalSince1970
+                    return (0...15).contains(delta) ? candidate : nil
+                }
+            }
+            if let notice, notice.recipient == attempt.recipient, isNewNotice(notice, in: notices, after: attempt.priorNotices) {
                 _ = confirmTransfer(uid: uid, account: attempt.recipient, at: attempt.recipientIndex)
                 return .confirmed(agentLabel: attempt.recipient)
             }
-        }
-        if attempt.baselineTailMessageID == nil, attempt.allowsTimestampConfirmation == true,
-           let history = transferHistory(in: tree.rootSnapshot),
-           let notice = PDDAXIncomingTransfer.transferNotices(in: history).last,
-           notice.hasStableID, notice.recipient == attempt.recipient,
-           let milliseconds = PDDChatParser.nativeMessageMilliseconds(notice.marker),
-           Date(timeIntervalSince1970: Double(milliseconds) / 1_000) >= attempt.submittedAt,
-           isNewNotice(notice, in: noticeCounts(in: history), after: attempt.priorNotices) {
-            _ = confirmTransfer(uid: uid, account: attempt.recipient, at: attempt.recipientIndex)
-            return .confirmed(agentLabel: attempt.recipient)
         }
         if allowRejection,
            let detail = transferRejections(for: attempt.recipient, in: tree.rootSnapshot).subtracting(attempt.priorRejections).sorted().first {
@@ -561,6 +570,8 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             }
             let matchesControl = try backend.bindElement(action.controlID)
             priorNotices.merge(noticeCounts(in: tree.rootSnapshot), uniquingKeysWith: max)
+            let priorRejections = transferRejections(for: action.agentLabel, in: tree.rootSnapshot)
+            var submissionStarted = false
             try press(control, uid: uid, step: "transfer-recipient-clicked")
             try await sleep(0.15)
             try lease.validate()
@@ -571,14 +582,21 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                     return try transferRecipientAnchor(action, in: current, matchesControl: matchesControl,
                         currentAgent: agent, uid: uid)
                 }, beforeSubmitting: { _ in
+                    submissionStarted = true
                     AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started",
                         detail: action.agentLabel)
                 })
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as UIOperationLeaseError {
+                throw error
             } catch {
                 AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-menu-control-failed",
                     detail: "recipient=\(action.agentLabel) \(error.localizedDescription)")
+                guard submissionStarted else { throw PDDTransferPrecommitError(detail: error.localizedDescription) }
                 // Observe the result before any other recipient is attempted: a menu item may submit directly.
-                let result = try await waitForTransferResult(recipient: action.agentLabel, priorNotices: priorNotices, lease: lease)
+                let result = try await waitForTransferResult(uid: uid, targets: expectedTargets,
+                    recipient: action.agentLabel, priorNotices: priorNotices, lease: lease)
                 if result.succeeded {
                     return confirmTransfer(uid: uid, account: action.agentLabel, at: index)
                 }
@@ -586,13 +604,24 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                 return .failed("无法定位转移确认控件：\(error.localizedDescription)")
             }
 
-            let confirmation = try await waitForTransferResult(recipient: action.agentLabel, priorNotices: priorNotices, lease: lease)
+            guard submissionStarted else { throw PDDTransferPrecommitError(detail: "确认转移前菜单已关闭") }
+            let confirmation = try await waitForTransferResult(uid: uid, targets: expectedTargets,
+                recipient: action.agentLabel, priorNotices: priorNotices, lease: lease)
             if confirmation.succeeded {
                 return confirmTransfer(uid: uid, account: action.agentLabel, at: index)
             }
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-not-confirmed", detail: action.agentLabel)
             if !PDDAXControlSelection.isTransferDialogVisible(in: confirmation.tree.nodes) {
                 return .failed("转移弹窗已关闭，但未确认接收客服为选定客服；停止进一步转移")
+            }
+            // An open dialog alone says nothing about whether the platform
+            // accepted the click. Try another agent only after a fresh explicit
+            // rejection of this particular recipient in the same dialog.
+            do { try verifyDialog(confirmation.tree) }
+            catch { return .failed("转移结果待核对；停止进一步转移：\(error.localizedDescription)") }
+            guard !transferRejections(for: action.agentLabel, in: confirmation.tree.rootSnapshot)
+                .subtracting(priorRejections).isEmpty else {
+                return .failed("尚未确认选定客服接收转移；停止进一步转移")
             }
             tree = confirmation.tree
         }
@@ -884,6 +913,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
     }
 
     private func waitForTransferResult(
+        uid: String, targets: Set<String>?,
         recipient: String,
         priorNotices: [PDDAXIncomingTransfer.TransferNotice: Int],
         lease: UIOperationLease
@@ -891,10 +921,12 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         var latest = try backend.readSemanticTree()
         for _ in 0..<10 {
             try lease.validate()
-            if !PDDAXControlSelection.isTransferDialogVisible(in: latest.nodes) {
-                let notices = PDDAXIncomingTransfer.transferNotices(in: latest.rootSnapshot)
+            if !PDDAXControlSelection.isTransferDialogVisible(in: latest.nodes),
+               targets.map({ matchesReplyHandoffChat(uid: uid, targets: $0, in: latest) }) ?? true,
+               let history = targets == nil ? latest.rootSnapshot : transferHistory(in: latest.rootSnapshot) {
+                let notices = PDDAXIncomingTransfer.transferNotices(in: history)
                 if let notice = notices.last, notice.recipient == recipient,
-                   isNewNotice(notice, in: noticeCounts(in: latest.rootSnapshot), after: priorNotices) {
+                   isNewNotice(notice, in: noticeCounts(in: history), after: priorNotices) {
                     return (true, latest)
                 }
             }

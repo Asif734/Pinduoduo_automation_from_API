@@ -3,6 +3,11 @@ import Foundation
 /// Verified observations survive a chat switch or crash. This is capture evidence,
 /// never an authorization to write to a customer or a Codex submission receipt.
 struct PDDVerifiedCaptureInbox {
+    struct UnassignedEvidence: Codable {
+        let messageID: String
+        let firstObservedAt: Date
+        var message: PDDChatMessage?
+    }
     struct Entry: Codable {
         let uid: String
         var locator: PDDConversationLocator
@@ -17,6 +22,38 @@ struct PDDVerifiedCaptureInbox {
     }
     let root: URL
     private var directory: URL { root.appendingPathComponent("capture-inbox", isDirectory: true) }
+    private var unassignedDirectory: URL { directory.appendingPathComponent("unassigned", isDirectory: true) }
+
+    private func unassignedURL(_ id: String) -> URL? {
+        guard PDDChatParser.nativeMessageMilliseconds(id) != nil else { return nil }
+        return unassignedDirectory.appendingPathComponent(id + ".json")
+    }
+
+    func unassignedEvidence(messageID: String) throws -> UnassignedEvidence? {
+        guard let path = unassignedURL(messageID),
+              FileManager.default.fileExists(atPath: path.path) else { return nil }
+        let evidence = try JSONDecoder().decode(UnassignedEvidence.self, from: Data(contentsOf: path))
+        guard evidence.messageID == messageID else { return nil }
+        return evidence
+    }
+
+    func observeUnassigned(messageID: String, message: PDDChatMessage?, at date: Date) throws {
+        guard let path = unassignedURL(messageID),
+              message.map({ $0.id == messageID && $0.sender == .customer }) ?? true else { return }
+        var evidence = try unassignedEvidence(messageID: messageID)
+            ?? UnassignedEvidence(messageID: messageID, firstObservedAt: date, message: nil)
+        if evidence.message == nil { evidence.message = message }
+        try FileManager.default.createDirectory(at: unassignedDirectory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(evidence).write(to: path, options: .atomic)
+    }
+
+    func finishUnassigned(messageIDs: Set<String>) throws {
+        for id in messageIDs {
+            guard let path = unassignedURL(id),
+                  FileManager.default.fileExists(atPath: path.path) else { continue }
+            try FileManager.default.removeItem(at: path)
+        }
+    }
     private func url(_ uid: String) throws -> URL {
         guard PerUserAXStore.validUID(uid) else { throw PerUserAXStoreError.invalidUID }
         return directory.appendingPathComponent(uid + ".json")

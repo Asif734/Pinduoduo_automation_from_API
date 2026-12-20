@@ -13,7 +13,9 @@ struct PDDAXVisibleMessageEvidence: Equatable, Sendable {
         capturedAt: Date = Date()
     ) -> PDDAXVisibleMessageEvidence {
         var nodes: [AXNodeSnapshot] = []
-        collectMessageNodes(in: root, into: &nodes)
+        if let activeRoot = PDDChatParser.activeMessageRoot(in: root) {
+            collectMessageNodes(in: activeRoot, into: &nodes)
+        }
         var messages: [PDDChatMessage] = []
         var diagnostics: [String] = []
         for node in nodes {

@@ -220,7 +220,7 @@ enum PinduoduoV2ClientError: Error, LocalizedError, Equatable {
     case invalidRequest(String)
     case invalidResponse(String)
     case invalidJSON(operation: String, field: String, problem: String)
-    case http(status: Int, code: String?, message: String?, retryAfter: TimeInterval?)
+    case http(status: Int, code: String?, message: String?, retryAfter: TimeInterval?, requestID: String? = nil)
     case transport(String)
     case jobFailed(code: String, message: String?)
     case overallDeadline
@@ -234,7 +234,7 @@ enum PinduoduoV2ClientError: Error, LocalizedError, Equatable {
         case .invalidResponse(let value): return value
         case .invalidJSON(let operation, let field, let problem):
             return "Pinduoduo V2 \(operation) JSON: \(problem) at \(field)"
-        case .http(let status, let code, let message, _):
+        case .http(let status, let code, let message, _, _):
             return ["HTTP \(status)", code, message].compactMap { $0 }.joined(separator: " ")
         case .transport(let value): return value
         case .jobFailed(let code, let message): return [code, message].compactMap { $0 }.joined(separator: " ")
@@ -247,13 +247,13 @@ enum PinduoduoV2ClientError: Error, LocalizedError, Equatable {
     var retryable: Bool {
         switch self {
         case .transport, .overallDeadline: return true
-        case .http(let status, _, _, _): return status == 429 || status == 503
+        case .http(let status, _, _, _, _): return [429, 500, 502, 503, 504].contains(status)
         case .invalidConfiguration, .invalidRequest, .invalidResponse, .invalidJSON, .jobFailed, .expired, .recoveryPending: return false
         }
     }
 
     var retryAfter: TimeInterval? {
-        if case .http(_, _, _, let value) = self { return value }
+        if case .http(_, _, _, let value, _) = self { return value }
         return nil
     }
 }

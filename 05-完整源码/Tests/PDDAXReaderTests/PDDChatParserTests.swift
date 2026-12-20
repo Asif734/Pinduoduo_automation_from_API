@@ -4,6 +4,21 @@ import XCTest
 final class PDDChatParserTests: XCTestCase {
     private let capturedAt = Date(timeIntervalSince1970: 1_777_000_000)
 
+    func testOnlyUniqueActiveMessageListSuppliesIdentityAndPayload() {
+        let actual = message(id: "middlePanel_list_1756348090123", senderClass: "[buyer-item]",
+                             contentChildren: [value("active")])
+        let outside = message(id: "middlePanel_list_1756348090456", senderClass: "[buyer-item]",
+                              contentChildren: [value("outside")])
+        let list = AXNodeSnapshot(role: "AXList", attributes: [("AXDOMClassList", "[msg-list]")], children: [actual])
+        let pane = AXNodeSnapshot(role: "AXGroup", attributes: [("AXDOMClassList", "[middle-panel]")], children: [list])
+        let root = AXNodeSnapshot(role: "AXWindow", children: [outside, pane])
+        XCTAssertEqual(PDDChatParser.customerMessageIDs(in: root), ["middlePanel_list_1756348090123"])
+        XCTAssertEqual(PDDAXVisibleMessageEvidence.extract(root: root).messages.map(\.content), ["active"])
+        let ambiguous = AXNodeSnapshot(role: "AXWindow", children: [pane, pane])
+        XCTAssertTrue(PDDChatParser.customerMessageIDs(in: ambiguous).isEmpty)
+        XCTAssertFalse(PDDAXVisibleMessageEvidence.extract(root: ambiguous).isStructurallyValid)
+    }
+
     func testParsesCustomerTextAndTimestampFromOnemsg() {
         let root = message(
             id: "middlePanel_list_1756348090123",
