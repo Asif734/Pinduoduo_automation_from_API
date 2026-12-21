@@ -71,7 +71,7 @@ protocol AutoReplyAutomationDriver: AnyObject {
         uid: String, lease: UIOperationLease
     ) async throws -> AutoReplyTransferResult
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
-                                  excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  excludedRecipients: Set<String>, transferReason: CodexTransferReason, lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult
     func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
@@ -149,7 +149,7 @@ extension AutoReplyAutomationDriver {
     }
 
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
-                                  excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  excludedRecipients: Set<String>, transferReason: CodexTransferReason, lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult {
         switch try await transferToAnyHuman(uid: uid, lease: lease) {
@@ -2036,9 +2036,11 @@ final class AutoReplyScheduler: ObservableObject {
                     root: store.rootDirectory, uid: task.uid, messageIDs: closedIDs)
             }
             try CodexSessionRegistry(rootDirectory: store.rootDirectory).invalidate(uid: task.uid)
+            let submittedReason = state.transferTasks[index].submission?.reasonText
             appendEvent(
                 uid: task.uid, kind: "transfer-completed",
-                detail: "已无原因直接转移给：\(agentLabel)"
+                detail: submittedReason.map { "已转移给：\(agentLabel) · reason=\($0)" }
+                    ?? "已无原因直接转移给：\(agentLabel)"
             )
         case .failed(let reason):
             state.transferTasks[index].state = .failed
@@ -2091,7 +2093,7 @@ final class AutoReplyScheduler: ObservableObject {
                             lease: lease, beforeSubmitting: checkpoint)
                     }
                     return try await driver.transferReplyThenHandoff(uid: task.uid, expectedCustomerMessageIDs: targets,
-                        excludedRecipients: excluded, lease: lease, beforeSubmitting: checkpoint)
+                        excludedRecipients: excluded, transferReason: task.reason, lease: lease, beforeSubmitting: checkpoint)
                 }
             }
         } catch is PDDDiscoveryTimeoutAlreadyResolved where task.discoveryTimeout != nil && task.submission == nil {

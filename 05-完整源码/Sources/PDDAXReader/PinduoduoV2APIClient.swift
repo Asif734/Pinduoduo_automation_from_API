@@ -86,7 +86,14 @@ struct PinduoduoV2APIClient: Sendable {
     private let uploadGate: PinduoduoV2UploadGate
     private let hongkongStatus = PinduoduoV2StatusCache()
     private let singaporeStatus = PinduoduoV2StatusCache()
-    private var statusCache: PinduoduoV2StatusCache { server == .hongkong ? hongkongStatus : singaporeStatus }
+    private let linuxStatus = PinduoduoV2StatusCache()
+    private var statusCache: PinduoduoV2StatusCache {
+        switch server {
+        case .hongkong: return hongkongStatus
+        case .singapore: return singaporeStatus
+        case .linux: return linuxStatus
+        }
+    }
 
     init(
         transport: any PinduoduoV2Transporting = PinduoduoV2URLSessionTransport(),

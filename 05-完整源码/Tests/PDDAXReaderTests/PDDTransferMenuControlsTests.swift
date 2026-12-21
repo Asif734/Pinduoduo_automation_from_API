@@ -6,6 +6,179 @@ import XCTest
 final class PDDTransferMenuControlsTests: XCTestCase {
     private let anchor = CGRect(x: 900, y: 350, width: 40, height: 20)
 
+    func testTransferRemarkMapsAllAPICategoriesToChinese() {
+        let expected: [CodexTransferReason: String] = [
+            .customerExplicitlyRequestedHuman: "需要人工客服",
+            .troubleshootingExhausted: "故障排查",
+            .explicitReturnRefund: "退货退款",
+            .remoteAssistance: "远程协助",
+            .refundOperation: "退款处理",
+            .logisticsLookup: "物流查询"
+        ]
+        for reason in CodexTransferReason.allCases {
+            XCTAssertEqual(reason.pddTransferRemark, expected[reason])
+            if let text = reason.pddTransferRemark {
+                XCTAssertFalse(text.contains("_"))
+                XCTAssertLessThanOrEqual(text.utf16.count, 60)
+            }
+        }
+        XCTAssertEqual(CodexTransferReason.customerExplicitlyRequestedHuman.rawValue, "customer_explicitly_requested_human")
+        XCTAssertEqual(CodexTransferReason.troubleshootingExhausted.rawValue, "troubleshooting_exhausted")
+    }
+
+    func testCustomRemarkVerifiesValueAndCounterBeforeOnlyFooterSend() async throws {
+        let backend = MenuBackend(nodes: dialog + customMenu(value: "", count: 0, enabled: false)
+            + [node(99, label: "发送", frame: .init(x: 1100, y: 690, width: 30, height: 20))])
+        backend.onSetValue = { id, value in
+            XCTAssertEqual(id.rawValue, 102)
+            backend.nodes = self.dialog + self.customMenu(value: value, count: value.utf16.count, enabled: true)
+        }
+        var submitted: [String?] = []
+        backend.onPress = { id in
+            XCTAssertEqual(id.rawValue, 104)
+            XCTAssertEqual(submitted, ["需要人工客服"])
+        }
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: MenuClicker(), reader: MenuReader(), sleep: { _ in })
+        try await submitter.submit(uid: "customer", reasonText: "需要人工客服", lease: lease(),
+            recipientAnchor: { _ in self.anchor }, beforeSubmitting: { _, reason in submitted.append(reason) })
+        XCTAssertEqual(backend.writes.map { $0.1 }, ["需要人工客服"])
+        XCTAssertEqual(backend.pressed.map(\.rawValue), [104])
+        XCTAssertEqual(submitted, ["需要人工客服"])
+    }
+
+    func testHiddenCustomRemarkFocusExposesAXFieldAndWritesBeforeSubmitting() async throws {
+        // Live PDD displays the portal below the recipient, but it is absent
+        // from the accessibility tree until the custom input receives focus.
+        let backend = MenuBackend(nodes: dialog)
+        let reader = MenuReader()
+        let recipient = CGRect(x: 952, y: 500, width: 24, height: 17)
+        reader.results = [menu(y: 740) + [
+            .init(text: "其它转移原因", box: .init(x: 875, y: 788, width: 80, height: 16), confidence: 1),
+            line("发送", x: 1025, y: 788), line("发送", x: 1025, y: 850)
+        ]]
+        let clicker = MenuClicker()
+        clicker.onClick = {
+            backend.nodes = self.dialog + self.customMenu(value: "", count: 0, enabled: false)
+        }
+        backend.onSetValue = { _, value in
+            backend.nodes = self.dialog + self.customMenu(value: value, count: value.utf16.count, enabled: true)
+        }
+        var submitted: [String?] = []
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: clicker, reader: reader, sleep: { _ in })
+        try await submitter.submit(uid: "customer", reasonText: "需要人工客服", lease: lease(),
+            recipientAnchor: { _ in recipient }, beforeSubmitting: { _, reason in submitted.append(reason) })
+        XCTAssertEqual(clicker.points, [.init(x: 915, y: 796)])
+        XCTAssertEqual(backend.writes.map { $0.1 }, ["需要人工客服"])
+        XCTAssertEqual(backend.pressed.map(\.rawValue), [104])
+        XCTAssertEqual(submitted, ["需要人工客服"])
+    }
+
+    func testCustomRemarkFieldRequiresUniquePlaceholderBelowVerifiedTransferMenu() {
+        let recipient = CGRect(x: 952, y: 500, width: 24, height: 17)
+        let field = PDDOCRLine(text: "其它转移原因", box: .init(x: 875, y: 788, width: 80, height: 16), confidence: 1)
+        XCTAssertNil(PDDTransferMenuControls.customRemarkField(in: [field], anchor: recipient))
+        XCTAssertNil(PDDTransferMenuControls.customRemarkField(in: menu(y: 740) + [field, field], anchor: recipient))
+        XCTAssertNil(PDDTransferMenuControls.customRemarkField(in: menu(y: 600) + [field], anchor: recipient))
+        XCTAssertEqual(PDDTransferMenuControls.customRemarkField(in: menu(y: 740) + [field], anchor: recipient), field.box)
+    }
+
+    func testHiddenRemarkDoesNotFocusStaleOCRAfterRecipientMoves() async throws {
+        let backend = MenuBackend(nodes: dialog)
+        let reader = MenuReader()
+        var recipient = CGRect(x: 952, y: 500, width: 24, height: 17)
+        reader.results = [menu(y: 740) + [
+            .init(text: "其它转移原因", box: .init(x: 875, y: 788, width: 80, height: 16), confidence: 1)
+        ]]
+        reader.onRead = { recipient = recipient.offsetBy(dx: 0, dy: 13) }
+        let clicker = MenuClicker()
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: clicker, reader: reader, sleep: { _ in })
+        do {
+            try await submitter.submit(uid: "customer", reasonText: "需要人工客服", lease: lease(),
+                recipientAnchor: { _ in recipient }, beforeSubmitting: { _, _ in XCTFail("Stale OCR must not submit") })
+            XCTFail("Continuously moving controls must not submit")
+        } catch {}
+        XCTAssertTrue(clicker.points.isEmpty)
+        XCTAssertTrue(backend.writes.isEmpty)
+        XCTAssertTrue(backend.pressed.isEmpty)
+    }
+
+    func testUnverifiedCustomRemarkClearsDraftThenUsesDirectReason() async throws {
+        let direct = node(10, label: "无原因直接转移", frame: .init(x: 860, y: 612, width: 140, height: 20))
+        let backend = MenuBackend(nodes: dialog + customMenu(value: "", count: 0, enabled: false) + [direct])
+        backend.onSetValue = { _, value in
+            // The renderer accepts the value but never enables the custom Send.
+            backend.nodes = self.dialog + self.customMenu(value: value, count: 0, enabled: false) + [direct]
+        }
+        var submitted: [String?] = []
+        backend.onPress = { id in
+            XCTAssertEqual(id.rawValue, 10)
+            XCTAssertEqual(submitted.count, 1)
+            XCTAssertNil(submitted[0])
+            backend.nodes = []
+        }
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: MenuClicker(), reader: MenuReader(), sleep: { _ in })
+        try await submitter.submit(uid: "customer", reasonText: "故障排查", lease: lease(),
+            recipientAnchor: { _ in self.anchor }, beforeSubmitting: { _, reason in submitted.append(reason) })
+        XCTAssertEqual(backend.writes.map { $0.1 }, ["故障排查", ""])
+        XCTAssertEqual(backend.pressed.map(\.rawValue), [10])
+        XCTAssertEqual(submitted.count, 1)
+        XCTAssertNil(submitted[0])
+    }
+
+    func testMissingCustomRemarkFallsBackToVerifiedDirectMenu() async throws {
+        let direct = node(10, label: "无原因直接转移", frame: .init(x: 860, y: 612, width: 140, height: 20))
+        let backend = MenuBackend(nodes: dialog + [direct])
+        backend.onPress = { _ in backend.nodes = [] }
+        var submitted: [String?] = []
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: MenuClicker(), reader: MenuReader(), sleep: { _ in })
+        try await submitter.submit(uid: "customer", reasonText: "物流查询", lease: lease(),
+            recipientAnchor: { _ in self.anchor }, beforeSubmitting: { _, reason in submitted.append(reason) })
+        XCTAssertTrue(backend.writes.isEmpty)
+        XCTAssertEqual(backend.pressed.map(\.rawValue), [10])
+        XCTAssertEqual(submitted.count, 1)
+        XCTAssertNil(submitted[0])
+    }
+
+    func testCustomSendFailureAfterCheckpointNeverFallsBackToDirect() async throws {
+        let direct = node(10, label: "无原因直接转移", frame: .init(x: 860, y: 612, width: 140, height: 20))
+        let backend = MenuBackend(nodes: dialog + customMenu(value: "", count: 0, enabled: false) + [direct])
+        backend.onSetValue = { _, value in
+            backend.nodes = self.dialog + self.customMenu(value: value, count: value.utf16.count, enabled: true) + [direct]
+        }
+        backend.pressError = CocoaError(.fileReadUnknown)
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: MenuClicker(), reader: MenuReader(), sleep: { _ in })
+        var submitted: [String?] = []
+        do {
+            try await submitter.submit(uid: "customer", reasonText: "退款处理", lease: lease(),
+                recipientAnchor: { _ in self.anchor }, beforeSubmitting: { _, reason in submitted.append(reason) })
+            XCTFail("Unconfirmed submission must propagate")
+        } catch {}
+        XCTAssertEqual(submitted, ["退款处理"])
+        XCTAssertEqual(backend.pressed.map(\.rawValue), [104])
+        XCTAssertEqual(backend.writes.map { $0.1 }, ["退款处理"])
+    }
+
+    func testCustomRemarkNeverSubmitsIfRecipientChangesAfterWrite() async throws {
+        let backend = MenuBackend(nodes: dialog + customMenu(value: "", count: 0, enabled: false))
+        var changed = false
+        backend.onSetValue = { _, value in
+            backend.nodes = self.dialog + self.customMenu(value: value, count: value.utf16.count, enabled: true)
+            changed = true
+        }
+        let submitter = PDDTransferMenuSubmitter(backend: backend, clicker: MenuClicker(), reader: MenuReader(), sleep: { _ in })
+        var commits = 0
+        do {
+            try await submitter.submit(uid: "customer", reasonText: "远程协助", lease: lease(),
+                recipientAnchor: { _ in
+                    if changed { throw PDDTransferPrecommitError(detail: "recipient changed") }
+                    return self.anchor
+                }, beforeSubmitting: { _, _ in commits += 1 })
+            XCTFail("Recipient change must prevent submission")
+        } catch {}
+        XCTAssertEqual(commits, 0)
+        XCTAssertTrue(backend.pressed.isEmpty)
+    }
+
     func testAXSubmissionReReadsTheSendControlAfterReasonChangesTree() async throws {
         let reason = node(10, label: "无原因直接转移", frame: .init(x: 850, y: 600, width: 140, height: 20))
         let backend = MenuBackend(nodes: dialog + [reason])
@@ -53,7 +226,7 @@ final class PDDTransferMenuControlsTests: XCTestCase {
             reader: reader, sleep: { _ in })
         var commits = 0
         try await submitter.submit(uid: "customer", lease: lease(),
-            recipientAnchor: { _ in current }, beforeSubmitting: { _ in commits += 1 })
+            recipientAnchor: { _ in current }, beforeSubmitting: { _, _ in commits += 1 })
         XCTAssertEqual(reader.calls, 4)
         XCTAssertEqual(commits, 2)
         XCTAssertEqual(clicker.points, [.init(x: 920, y: 620), .init(x: 1085, y: 640)])
@@ -94,7 +267,7 @@ final class PDDTransferMenuControlsTests: XCTestCase {
             reads += 1
             if reads == 1 || reads == 3 { throw PDDTransferPrecommitError(detail: "Recipient temporarily absent") }
             return self.anchor
-        }, beforeSubmitting: { _ in commits += 1 })
+        }, beforeSubmitting: { _, _ in commits += 1 })
         XCTAssertEqual(backend.pressed.map(\.rawValue), [10, 51])
         XCTAssertEqual(commits, 2)
         XCTAssertEqual(reads, 4)
@@ -310,6 +483,23 @@ final class PDDTransferMenuControlsTests: XCTestCase {
         .init(id: .init(rawValue: id), parentID: id == 1 ? nil : .init(rawValue: 1), role: "AXButton",
             value: label, title: nil, domIdentifier: nil, domClasses: [], actionNames: ["AXPress"], isSettable: false, frame: frame)
     }
+    private func customMenu(value: String, count: Int, enabled: Bool) -> [PDDAXSemanticNode<AXElementToken>] {
+        func element(_ id: Int, parent: Int?, role: String, value: String? = nil, classes: Set<String> = [],
+                     frame: CGRect, settable: Bool = false, press: Bool = false) -> PDDAXSemanticNode<AXElementToken> {
+            .init(id: .init(rawValue: id), parentID: parent.map { .init(rawValue: $0) }, role: role,
+                value: value, title: nil, domIdentifier: nil, domClasses: classes,
+                actionNames: press ? ["AXPress"] : [], isSettable: settable, frame: frame)
+        }
+        return [
+            element(100, parent: nil, role: "AXGroup", classes: ["transform-list-popover"], frame: .init(x: 859, y: 403, width: 210, height: 291)),
+            element(101, parent: 100, role: "AXGroup", classes: ["transfer-remark-edit-box"], frame: .init(x: 860, y: 645, width: 208, height: 48)),
+            element(102, parent: 101, role: "AXTextField", value: value, classes: ["el-input__inner"], frame: .init(x: 860, y: 649, width: 156, height: 40), settable: true),
+            element(103, parent: 101, role: "AXStaticText", value: "\(count)/60", frame: .init(x: 876, y: 679, width: 21, height: 12)),
+            element(104, parent: 101, role: "AXGroup", classes: enabled ? ["edit-submit-span"] : ["edit-submit-span", "disabled"], frame: .init(x: 1016, y: 649, width: 52, height: 40), press: true),
+            element(105, parent: 104, role: "AXStaticText", value: "发送", frame: .init(x: 1025, y: 663, width: 28, height: 17))
+        ]
+    }
+
     private func menu(y: CGFloat) -> [PDDOCRLine] {
         [.init(text: "无原因直接转移", box: .init(x: 850, y: y, width: 140, height: 20), confidence: 1),
          line("催发货", x: 850, y: y - 150), line("换货问题", x: 850, y: y - 40)]
@@ -327,11 +517,18 @@ final class PDDTransferMenuControlsTests: XCTestCase {
     var nodes: [PDDAXSemanticNode<AXElementToken>]
     var pressed: [AXElementToken] = []
     var onPress: ((AXElementToken) -> Void)?
+    var pressError: Error?
+    var onSetValue: ((AXElementToken, String) -> Void)?
+    var writes: [(AXElementToken, String)] = []
     init(nodes: [PDDAXSemanticNode<AXElementToken>]) { self.nodes = nodes }
     func readSemanticTree() throws -> PDDAXSemanticTree { .init(rootSnapshot: .init(role: "AXWindow"), nodes: nodes) }
-    func performPress(_ id: AXElementToken) throws { pressed.append(id); onPress?(id) }
-    func setValue(_ text: String, on id: AXElementToken) throws {}
-    func value(of id: AXElementToken) throws -> String { "" }
+    func performPress(_ id: AXElementToken) throws {
+        pressed.append(id)
+        if let pressError { throw pressError }
+        onPress?(id)
+    }
+    func setValue(_ text: String, on id: AXElementToken) throws { writes.append((id, text)); onSetValue?(id, text) }
+    func value(of id: AXElementToken) throws -> String { nodes.first(where: { $0.id == id })?.value ?? "" }
 }
 @MainActor private final class MenuClicker: PDDTransferClicking {
     var points: [CGPoint] = []; var onClick: (() -> Void)?

@@ -148,7 +148,7 @@ struct AutoReplyView: View {
                         }
                         .disabled(model.canStop)
                         .accessibilityIdentifier("hosted-api-key")
-                        Menu("Server") {
+                        Menu(model.selectedServer.label) {
                             ForEach(PinduoduoV2Server.allCases, id: \.self) { server in
                                 Button {
                                     model.changeServer(server)

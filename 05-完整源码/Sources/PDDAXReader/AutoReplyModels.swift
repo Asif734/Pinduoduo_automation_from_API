@@ -380,6 +380,7 @@ struct PDDReplyThenTransferAttempt: Codable, Equatable, Sendable {
     var baselineTailMessageID: String? = nil
     var priorRejections: Set<String> = []
     var allowsTimestampConfirmation: Bool? = nil
+    var reasonText: String? = nil
 }
 
 struct AutoReplyTransferTask: Codable, Equatable, Sendable, Identifiable {

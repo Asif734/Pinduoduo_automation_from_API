@@ -204,6 +204,7 @@ enum PDDAXActionPolicy {
             || value == "转移会话" || title == "转移会话"
             || domClasses.contains { $0.lowercased().contains("transfer") }
             || domClasses.contains { $0.lowercased().contains("send-btn") }
+            || domClasses.contains("edit-submit-span")
     }
 
     static func shouldReadSettable(role: String) -> Bool {

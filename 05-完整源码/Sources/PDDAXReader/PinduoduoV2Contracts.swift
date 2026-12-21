@@ -3,6 +3,7 @@ import Foundation
 enum PinduoduoV2Server: String, Codable, Sendable, CaseIterable {
     case singapore
     case hongkong
+    case linux
 
     static let preferenceKey = "pinduoduoV2Server"
     static var selected: Self {
@@ -13,6 +14,7 @@ enum PinduoduoV2Server: String, Codable, Sendable, CaseIterable {
         switch self {
         case .singapore: "Singapore server"
         case .hongkong: "Hongkong Server"
+        case .linux: "Linux server"
         }
     }
 
@@ -20,6 +22,7 @@ enum PinduoduoV2Server: String, Codable, Sendable, CaseIterable {
         switch self {
         case .singapore: URL(string: "https://grozziie.zjweiting.com:8035")!
         case .hongkong: URL(string: "https://grozziieget.zjweiting.com:8033")!
+        case .linux: URL(string: "https://cloud.grozziie.com:3081")!
         }
     }
 

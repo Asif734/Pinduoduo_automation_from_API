@@ -224,13 +224,13 @@ final class PDDLiveAutoReplyDriver: AutoReplyAutomationDriver {
     }
 
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
-                                  excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  excludedRecipients: Set<String>, transferReason: CodexTransferReason, lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult {
         guard let transferer else { return .failed("当前驱动未配置转人工执行器") }
         return try await withLease(lease) {
             try await transferer.transferReplyThenHandoff(uid: uid, expectedCustomerMessageIDs: expectedCustomerMessageIDs,
-                excludedRecipients: excludedRecipients, lease: lease, beforeSubmitting: beforeSubmitting)
+                excludedRecipients: excludedRecipients, transferReason: transferReason, lease: lease, beforeSubmitting: beforeSubmitting)
         }
     }
 

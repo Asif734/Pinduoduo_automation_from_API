@@ -1634,7 +1634,7 @@ final class AutoReplySchedulerTests: XCTestCase {
         driver.discoveries = [.init(uid: uid, hasUnreadEvidence: true)]
         driver.deliveryResults = [.uncertain("reply verification still pending")]
         let submission = PDDReplyThenTransferAttempt(recipient: "客服乙", recipientIndex: 1,
-            priorNotices: [:], submittedAt: clock.value)
+            priorNotices: [:], submittedAt: clock.value, reasonText: "require support")
         driver.replyThenTransferSubmission = submission
         let store = AutoReplyStore(rootDirectory: root)
         let scheduler = try AutoReplyScheduler(driver: driver, generator: TransferReplyGenerator(), store: store,
@@ -1646,6 +1646,8 @@ final class AutoReplySchedulerTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(3))
         }
         let pending = try XCTUnwrap(store.load().transferTasks.first)
+        XCTAssertEqual(driver.replyThenTransferReasons, [.customerExplicitlyRequestedHuman])
+        XCTAssertEqual(pending.reason, .customerExplicitlyRequestedHuman)
         XCTAssertEqual(pending.submission, submission)
         XCTAssertEqual(pending.nextAttemptAt, clock.value.addingTimeInterval(2))
         XCTAssertEqual(driver.transferredUIDs, [uid])
@@ -4716,10 +4718,12 @@ final class ControlledAutoReplyDriver: AutoReplyAutomationDriver {
             : transferResults.removeFirst()
     }
 
+    private(set) var replyThenTransferReasons: [CodexTransferReason] = []
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>,
-                                  excludedRecipients: Set<String>, lease: UIOperationLease,
+                                  excludedRecipients: Set<String>, transferReason: CodexTransferReason, lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult {
+        replyThenTransferReasons.append(transferReason)
         if let submission = replyThenTransferSubmission {
             XCTAssertEqual(expectedCustomerMessageIDs.count, 1)
             try beforeSubmitting(submission)

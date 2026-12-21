@@ -953,15 +953,52 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         XCTAssertEqual(request.messages.map(\.id), [next.id])
     }
 
-    func testSingaporeAndHongkongUseTheirOwnStatusEndpoints() async throws {
+    func testAllServersUseTheirOwnStatusEndpoints() async throws {
         for (server, endpoint) in [
             (PinduoduoV2Server.singapore, "https://grozziie.zjweiting.com:8035/api/codex/pinduoduo/v2/status"),
-            (PinduoduoV2Server.hongkong, "https://grozziieget.zjweiting.com:8033/hongkong-codex-bridge/api/codex/pinduoduo/v2/status")
+            (PinduoduoV2Server.hongkong, "https://grozziieget.zjweiting.com:8033/hongkong-codex-bridge/api/codex/pinduoduo/v2/status"),
+            (PinduoduoV2Server.linux, "https://cloud.grozziie.com:3081/api/codex/pinduoduo/v2/status")
         ] {
             let transport = RecordingV2Transport(responses: [.success(response(status: 200, body: readyStatusJSON()))])
             _ = try await PinduoduoV2APIClient(transport: transport, server: server).status(apiKey: "pdd-private")
             XCTAssertEqual(transport.requests.first?.request.url?.absoluteString, endpoint + "?storeId=pinduoduo-default")
         }
+    }
+
+    func testServerStatusCacheIsIndependentWhenRoutingToLinux() async throws {
+        let transport = RecordingV2Transport(responses: PinduoduoV2Server.allCases.map { _ in
+            .success(response(status: 200, body: readyStatusJSON()))
+        })
+        let client = PinduoduoV2APIClient(transport: transport)
+        let now = Date()
+        for _ in 0..<2 {
+            for server in PinduoduoV2Server.allCases {
+                _ = try await client.routed(to: server).status(apiKey: "key", now: now)
+            }
+        }
+        XCTAssertEqual(transport.requests.map { $0.request.url?.host },
+            PinduoduoV2Server.allCases.map { $0.origin.host })
+        XCTAssertEqual(PinduoduoV2Server.linux.label, "Linux server")
+        XCTAssertEqual(PinduoduoV2Server.fromPollURL("https://cloud.grozziie.com:3081/api/codex/pinduoduo/v2/replies/job"), .linux)
+        XCTAssertNil(PinduoduoV2Server.fromPollURL("https://cloud.grozziie.com:3082/api/codex/pinduoduo/v2/replies/job"))
+    }
+
+    func testLinuxPollUsesLinuxOriginAndRejectsOtherServers() async throws {
+        let transport = RecordingV2Transport(responses: [
+            .success(response(status: 200, body: completedJSON(jobID: "job", uid: "uid", historyVersion: "v1")))
+        ])
+        let client = PinduoduoV2APIClient(transport: transport, server: .linux)
+        for server in [PinduoduoV2Server.singapore, .hongkong] {
+            await XCTAssertThrowsErrorAsync {
+                _ = try await client.poll(url: server.baseURL.appendingPathComponent("replies/job"),
+                    expectedJobID: "job", customerUID: "uid", historyVersion: "v1", apiKey: "key")
+            }
+        }
+        _ = try await client.poll(url: URL(string: "/api/codex/pinduoduo/v2/replies/job")!,
+            expectedJobID: "job", customerUID: "uid", historyVersion: "v1", apiKey: "key")
+        XCTAssertEqual(transport.requests.count, 1)
+        XCTAssertEqual(transport.requests.first?.request.url?.absoluteString,
+            "https://cloud.grozziie.com:3081/api/codex/pinduoduo/v2/replies/job?storeId=pinduoduo-default")
     }
 
     func testSwitchKeepsFrozenJobsPinnedAndStartsNewJobsOnSelectedServer() async throws {
@@ -971,14 +1008,18 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         let capture = try makeCapture(uid: "GZC-SWITCH", messages: [question], targets: [question.id])
         let existing = UUID()
         let fresh = UUID()
+        let linuxJob = UUID()
         let frozen = try PinduoduoV2RequestBuilder(rootDirectory: root, server: .singapore)
             .freeze(localJobID: existing, capture: capture)
         try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: capture.uid, server: .singapore)
             .markAccepted(messages: frozen.messageFingerprints, media: [:])
-        XCTAssertTrue(try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: capture.uid, server: .hongkong)
-            .snapshot().messages.isEmpty)
+        for server in [PinduoduoV2Server.hongkong, .linux] {
+            XCTAssertTrue(try PinduoduoV2HistoryLedger(rootDirectory: root, customerUID: capture.uid, server: server)
+                .snapshot().messages.isEmpty)
+        }
 
         let transport = RecordingV2Transport(responses: [
+            .success(response(status: 200, body: readyStatusJSON())), .failure(PinduoduoV2ClientError.invalidRequest("probe")),
             .success(response(status: 200, body: readyStatusJSON())), .failure(PinduoduoV2ClientError.invalidRequest("probe")),
             .success(response(status: 200, body: readyStatusJSON())), .failure(PinduoduoV2ClientError.invalidRequest("probe"))
         ])
@@ -988,12 +1029,18 @@ final class PinduoduoV2IntegrationTests: XCTestCase {
         for id in [existing, fresh] {
             await XCTAssertThrowsErrorAsync { _ = try await generator.generate(jobID: id, capture: capture) }
         }
+        let linuxGenerator = PinduoduoV2ReplyGenerator(rootDirectory: root,
+            client: PinduoduoV2APIClient(transport: transport), credentials: FixedV2Credential(value: "key"),
+            currentServer: { .linux })
+        await XCTAssertThrowsErrorAsync { _ = try await linuxGenerator.generate(jobID: linuxJob, capture: capture) }
         XCTAssertEqual(transport.requests.map { $0.request.url?.host },
                        Array(repeating: PinduoduoV2Server.singapore.origin.host, count: 2)
-                       + Array(repeating: PinduoduoV2Server.hongkong.origin.host, count: 2))
+                       + Array(repeating: PinduoduoV2Server.hongkong.origin.host, count: 2)
+                       + Array(repeating: PinduoduoV2Server.linux.origin.host, count: 2))
         let outbox = PinduoduoV2GenerationOutboxStore(rootDirectory: root)
         XCTAssertEqual(try outbox.load(existing)?.server, .singapore)
         XCTAssertEqual(try outbox.load(fresh)?.server, .hongkong)
+        XCTAssertEqual(try outbox.load(linuxJob)?.server, .linux)
     }
 
     func testHongkongPollReconstructsBridgeAndRejectsSingapore() async throws {

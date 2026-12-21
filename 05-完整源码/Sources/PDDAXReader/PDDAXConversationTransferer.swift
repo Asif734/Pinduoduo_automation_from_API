@@ -9,7 +9,7 @@ protocol PDDLiveConversationTransferring: AnyObject {
     func transferHostedFailure(uid: String, expectedCustomerMessageIDs: Set<String>,
                                lease: UIOperationLease) async throws -> AutoReplyTransferResult
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, excludedRecipients: Set<String>,
-                                  lease: UIOperationLease,
+                                  transferReason: CodexTransferReason, lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult
     func verifyReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, attempt: PDDReplyThenTransferAttempt,
@@ -45,7 +45,7 @@ extension PDDLiveConversationTransferring {
     }
 
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, excludedRecipients: Set<String>,
-                                  lease: UIOperationLease,
+                                  transferReason: CodexTransferReason, lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult {
         .failed("转接执行器无法核对已回复会话")
@@ -182,11 +182,12 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
     }
 
     func transferReplyThenHandoff(uid: String, expectedCustomerMessageIDs: Set<String>, excludedRecipients: Set<String>,
-                                  lease: UIOperationLease,
+                                  transferReason: CodexTransferReason = .none, lease: UIOperationLease,
                                   beforeSubmitting: @escaping (PDDReplyThenTransferAttempt) throws -> Void
     ) async throws -> PDDReplyThenTransferResult {
         guard !expectedCustomerMessageIDs.isEmpty else { return .failed("缺少原会话客户消息") }
         return try await transferVerifiedChat(uid: uid, excludedRecipients: excludedRecipients, lease: lease,
+            reasonText: transferReason.pddTransferRemark,
             open: { try await self.opener.openAndResolve(uid: uid, expectedCustomerMessageIDs: expectedCustomerMessageIDs) },
             matches: { self.matchesReplyHandoffChat(uid: uid, targets: expectedCustomerMessageIDs, in: $0) },
             beforeSubmitting: beforeSubmitting)
@@ -220,6 +221,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
 
     private func transferVerifiedChat(
         uid: String, excludedRecipients: Set<String>, lease: UIOperationLease,
+        reasonText: String? = nil,
         open: () async throws -> PDDAXSemanticTree, matches: @escaping (PDDAXSemanticTree) -> Bool,
         confirmationMatches: ((PDDAXSemanticTree) -> Bool)? = nil,
         previouslyTransferred: ((PDDAXSemanticTree) -> String?)? = nil,
@@ -285,7 +287,14 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                     throw PDDTransferPrecommitError(detail: "转移时切换了原会话")
                 }
             }
-            defer { dismissTransferDialog(uid: uid, lease: lease, verify: verifyOpenDialog) }
+            var customMenuOpened = false
+            defer {
+                if customMenuOpened {
+                    dismissTransferDialog(uid: uid, lease: lease)
+                } else {
+                    dismissTransferDialog(uid: uid, lease: lease, verify: verifyOpenDialog)
+                }
+            }
 
             let (tree, actions) = try await findTransferActions(in: opened, uid: uid, lease: lease,
                 currentAgent: agent, excluding: excludedRecipients, verify: verifyOpenDialog)
@@ -296,17 +305,21 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                 throw PDDAXSelectionError.missing("客服转移控件")
             }
             AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-recipient-selected", detail: action.agentLabel)
-            let matchesControl = try backend.bindElement(action.controlID)
+            let matchesControl = reasonText == nil ? try backend.bindElement(action.controlID) : nil
             try press(control, uid: uid, step: "transfer-recipient-clicked")
+            customMenuOpened = reasonText != nil
             try await sleep(0.15)
 
             do {
-                try await menuSubmitter.submit(uid: uid, lease: lease, recipientAnchor: { current in
+                try await menuSubmitter.submit(uid: uid, reasonText: reasonText, lease: lease, recipientAnchor: { current in
                     try checkLease(lease, uid: uid)
-                    try verifyOpenDialog(current)
+                    // The customer and recipient were verified before opening
+                    // the menu. Focusing the custom input can rebuild the AX
+                    // dialog and row elements even though the modal stays open.
+                    if !customMenuOpened { try verifyOpenDialog(current) }
                     return try transferRecipientAnchor(action, in: current, matchesControl: matchesControl,
                         currentAgent: agent, excluding: excludedRecipients, uid: uid)
-                }, beforeSubmitting: { current in
+                }, beforeSubmitting: { current, submittedReason in
                     if let attempt {
                         if let observed = replyHandoffResult(uid: uid, attempt: attempt, in: current, allowRejection: true) {
                             throw PDDTransferResultObserved(result: observed)
@@ -316,10 +329,11 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
                     let checkpoint = PDDReplyThenTransferAttempt(recipient: action.agentLabel, recipientIndex: index,
                         priorNotices: priorNotices, submittedAt: Date(),
                         baselineTailMessageID: tailID, priorRejections: transferRejections(for: action.agentLabel, in: current.rootSnapshot),
-                        allowsTimestampConfirmation: requireTail ? nil : true)
+                        allowsTimestampConfirmation: requireTail ? nil : true, reasonText: submittedReason)
                     try beforeSubmitting(checkpoint)
                     attempt = checkpoint
-                    AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started", detail: action.agentLabel)
+                    AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started",
+                        detail: "recipient=\(action.agentLabel); method=\(submittedReason == nil ? "direct" : "custom"); reason=\(submittedReason ?? "-")")
                 })
             } catch let signal as PDDTransferResultObserved {
                 return signal.result
@@ -576,12 +590,12 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
             try await sleep(0.15)
             try lease.validate()
             do {
-                try await menuSubmitter.submit(uid: uid, lease: lease, recipientAnchor: { current in
+                try await menuSubmitter.submit(uid: uid, reasonText: nil, lease: lease, recipientAnchor: { current in
                     try lease.validate()
                     try verifyDialog(current)
                     return try transferRecipientAnchor(action, in: current, matchesControl: matchesControl,
                         currentAgent: agent, uid: uid)
-                }, beforeSubmitting: { _ in
+                }, beforeSubmitting: { _, _ in
                     submissionStarted = true
                     AutomationStepLog.record(root: logRoot, uid: uid, step: "transfer-submit-started",
                         detail: action.agentLabel)
@@ -747,7 +761,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
 
     private func transferRecipientAnchor(
         _ selected: PDDOrdinaryTransferAction<AXElementToken>, in tree: PDDAXSemanticTree,
-        matchesControl: (AXElementToken) -> Bool, currentAgent: String?, excluding excluded: Set<String> = [],
+        matchesControl: ((AXElementToken) -> Bool)?, currentAgent: String?, excluding excluded: Set<String> = [],
         uid: String
     ) throws -> CGRect {
         let matches = try PDDAXControlSelection.ordinaryTransferActions(in: tree.nodes).filter {
@@ -756,7 +770,7 @@ final class PDDAXConversationTransferer: PDDLiveConversationTransferring {
         guard matches.count == 1, let row = matches.first else {
             throw PDDTransferPrecommitError(detail: "售后客服行无法唯一确认（可见匹配：\(matches.count)）")
         }
-        guard matchesControl(row.controlID) else {
+        guard matchesControl?(row.controlID) ?? true else {
             throw PDDTransferPrecommitError(detail: "选定售后客服的转移控件已更换")
         }
         guard PDDAXControlSelection.isEligibleTransferAction(row, currentAgent: currentAgent,
